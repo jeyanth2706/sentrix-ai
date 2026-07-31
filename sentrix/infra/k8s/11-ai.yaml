@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sentrix-ai, namespace: sentrix, labels: {app: sentrix-ai}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: sentrix-ai}}
+  template:
+    metadata: {labels: {app: sentrix-ai}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10002, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: ai
+          image: ghcr.io/gridvane/sentrix-ai:1.0.0
+          ports: [{containerPort: 8100}]
+          env:
+            - {name: AI_STUB_MODE, value: "false"}
+            - {name: MODEL_BUNDLE_VERSION, value: "2026.07"}
+          resources:
+            requests: {cpu: "2", memory: 4Gi}
+            limits:   {cpu: "4", memory: 8Gi}
+            # GPU nodes in production:
+            #   limits: {nvidia.com/gpu: 1}
+          livenessProbe:
+            httpGet: {path: /health, port: 8100}
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: {path: /health, port: 8100}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {}}]
+      # nodeSelector: {gpu: "true"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sentrix-ai, namespace: sentrix}
+spec:
+  selector: {app: sentrix-ai}
+  ports: [{port: 8100, targetPort: 8100}]

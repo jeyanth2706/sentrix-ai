@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Never back up tokens or cached footage metadata off-device. -->
+        <exclude domain="sharedpref" path="sentrix.tokens.xml" />
+        <exclude domain="database" path="sentrix.db" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="sentrix.tokens.xml" />
+    </device-transfer>
+</data-extraction-rules>

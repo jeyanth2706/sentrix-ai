@@ -1,0 +1,410 @@
+"""Device, channel, discovery and edge-node schemas."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime
+from typing import Any
+
+from pydantic import Field, field_validator, model_validator
+
+from app.schemas.common import SentrixModel
+
+
+class StreamProfileOut(SentrixModel):
+    uri: str | None = Field(
+        default=None, description="Redacted unless caller holds device:credentials"
+    )
+    codec: str = "H264"
+    width: int = 0
+    height: int = 0
+    fps: int = 0
+    bitrate_kbps: int = 0
+    is_substream: bool = False
+    resolution: str | None = None
+    meets_ai_minimum: bool = True
+
+
+class CapabilitiesOut(SentrixModel):
+    declared: list[str] = Field(default_factory=list, description="What the device claims.")
+    effective: list[str] = Field(
+        default_factory=list,
+        description="What actually worked when probed. This is the authoritative set.",
+    )
+    probed_at: datetime | None = None
+    quirks: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    probes: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DeviceIdentityOut(SentrixModel):
+    manufacturer: str | None = None
+    model: str | None = None
+    oem_lineage: str | None = Field(
+        default=None, description="True hardware manufacturer where the unit is rebadged."
+    )
+    firmware: str | None = None
+    serial: str | None = None
+    mac: str | None = None
+
+
+class AdapterInfo(SentrixModel):
+    id: str
+    version: str
+    transport: str | None = None
+    quirks: list[str] = Field(default_factory=list)
+
+
+class ERCompliance(SentrixModel):
+    """MeitY Essential Requirements posture. Advisory only.
+
+    The April 2026 mandate governs the *sale* of cameras, not the continued
+    operation of units already installed. We surface this to support
+    procurement planning, never as an alarm.
+    """
+
+    status: str = "unknown"
+    note: str | None = None
+    checked_at: date | None = None
+
+
+class DeviceCredentialsIn(SentrixModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class DeviceCreate(SentrixModel):
+    site_id: uuid.UUID
+    display_name: str = Field(min_length=1, max_length=255)
+    kind: str = "ip_camera"
+    ip_address: str
+    ports: dict[str, int] = Field(default_factory=lambda: {"http": 80, "rtsp": 554})
+    credentials: DeviceCredentialsIn | None = None
+    manufacturer: str | None = None
+    model: str | None = None
+    adapter_id: str | None = Field(
+        default=None, description="Auto-resolved from fingerprinting when omitted."
+    )
+    edge_node_id: uuid.UUID | None = None
+    location_note: str | None = None
+    auto_probe: bool = Field(default=True, description="Probe capabilities on creation.")
+    ownership_affirmed: bool = Field(
+        default=False,
+        description="Caller affirms authority over this device. Recorded in the audit log.",
+    )
+
+    @model_validator(mode="after")
+    def _require_affirmation(self) -> DeviceCreate:
+        if self.credentials and not self.ownership_affirmed:
+            raise ValueError(
+                "You must affirm authority over this device before supplying credentials."
+            )
+        return self
+
+
+class DeviceUpdate(SentrixModel):
+    display_name: str | None = None
+    location_note: str | None = None
+    mount_height_m: float | None = Field(default=None, ge=0, le=50)
+    warranty_expires: date | None = None
+    edge_node_id: uuid.UUID | None = None
+
+
+class StorageDisk(SentrixModel):
+    id: str | None = None
+    name: str | None = None
+    capacity_gb: float = 0
+    used_gb: float | None = None
+    free_gb: float | None = None
+    health: str = "unknown"
+    predicted_failure_days: float | None = None
+    smart_available: bool = False
+
+
+class StorageStatusOut(SentrixModel):
+    disks: list[StorageDisk] = Field(default_factory=list)
+    total_gb: float = 0
+    used_gb: float = 0
+    used_pct: float = 0
+    retention_days_actual: float | None = None
+    retention_days_target: int | None = None
+    recording_enabled: bool = True
+
+
+class DeviceOut(SentrixModel):
+    id: uuid.UUID
+    org_id: uuid.UUID
+    site_id: uuid.UUID
+    edge_node_id: uuid.UUID | None = None
+    display_name: str
+    kind: str
+    identity: DeviceIdentityOut
+    ip_address: str | None = None
+    ports: dict[str, int] = Field(default_factory=dict)
+    adapter: AdapterInfo | None = None
+    capabilities: CapabilitiesOut | None = None
+    state: str
+    last_seen_at: datetime | None = None
+    channel_count: int = 0
+    cred_is_weak: bool = False
+    compliance: ERCompliance | None = None
+    storage: StorageStatusOut | None = None
+    installed_at: date | None = None
+    warranty_expires: date | None = None
+    location_note: str | None = None
+    created_at: datetime
+
+
+class ChannelUpdate(SentrixModel):
+    display_name: str | None = None
+    zone_label: str | None = None
+    building: str | None = None
+    floor: str | None = None
+    floorplan_x: float | None = Field(default=None, ge=0, le=1)
+    floorplan_y: float | None = Field(default=None, ge=0, le=1)
+    bearing_deg: int | None = Field(default=None, ge=0, le=359)
+    fov_deg: int | None = Field(default=None, ge=1, le=360)
+    analysis_fps: int | None = Field(default=None, ge=1, le=30)
+    privacy_masks: list[dict[str, Any]] | None = None
+    is_restricted: bool | None = None
+
+
+class ChannelOut(SentrixModel):
+    id: uuid.UUID
+    org_id: uuid.UUID
+    site_id: uuid.UUID
+    device_id: uuid.UUID
+    channel_index: int
+    display_name: str
+    zone_label: str | None = None
+    building: str | None = None
+    floor: str | None = None
+    main_stream: StreamProfileOut | None = None
+    sub_stream: StreamProfileOut | None = None
+    is_ptz: bool = False
+    has_audio: bool = False
+    ai_enabled: bool = False
+    analysis_fps: int = 4
+    calibration_until: datetime | None = Field(
+        default=None,
+        description="AI arms only after the 48h learning window. Prevents day-one alert floods.",
+    )
+    privacy_masks: list[dict[str, Any]] = Field(default_factory=list)
+    is_restricted: bool = False
+    health_score: int | None = None
+    last_frame_at: datetime | None = None
+    skill_count: int = 0
+    floorplan_x: float | None = None
+    floorplan_y: float | None = None
+    bearing_deg: int | None = None
+    fov_deg: int | None = None
+
+
+# --------------------------------------------------------------- discovery
+class DiscoveryRequest(SentrixModel):
+    subnets: list[str] | None = Field(
+        default=None, description="CIDR blocks. Defaults to the edge node's local subnets."
+    )
+    use_ws_discovery: bool = True
+    port_scan: bool = True
+    ownership_affirmed: bool = Field(
+        description="Required. You must be authorised to scan this network."
+    )
+    credentials: list[DeviceCredentialsIn] | None = Field(
+        default=None,
+        max_length=5,
+        description="Optional credential set to trial. Rate-limited and lockout-aware.",
+    )
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError(
+                "Network discovery requires an explicit affirmation that you are "
+                "authorised to scan the target network."
+            )
+        return v
+
+
+class DiscoveredDeviceOut(SentrixModel):
+    ip: str
+    port: int = 80
+    mac: str | None = None
+    manufacturer_guess: str | None = None
+    model_guess: str | None = None
+    onvif_url: str | None = None
+    open_ports: list[int] = Field(default_factory=list)
+    confidence: float = 0
+    suggested_adapter: str | None = None
+    already_managed: bool = False
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class DiscoveryJobOut(SentrixModel):
+    job_id: uuid.UUID
+    site_id: uuid.UUID
+    status: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    scanned_hosts: int = 0
+    found: list[DiscoveredDeviceOut] = Field(default_factory=list)
+    error: str | None = None
+
+
+class AutoConfigureRequest(SentrixModel):
+    site_id: uuid.UUID
+    ip_address: str
+    credentials: DeviceCredentialsIn
+    ports: dict[str, int] | None = None
+    display_name: str | None = None
+    ownership_affirmed: bool
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError("You must affirm authority over this device.")
+        return v
+
+
+class AutoConfigureResult(SentrixModel):
+    device_id: uuid.UUID | None = None
+    ip: str
+    manufacturer: str
+    adapter_id: str
+    adapter_version: str
+    identity: DeviceIdentityOut | None = None
+    channels_found: int = 0
+    channels: list[dict[str, Any]] = Field(default_factory=list)
+    capabilities: CapabilitiesOut | None = None
+    quirks: list[str] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    errors: list[str] = Field(default_factory=list)
+    elapsed_ms: int = 0
+
+
+# -------------------------------------------------------------- edge nodes
+class EdgeNodeCreate(SentrixModel):
+    site_id: uuid.UUID
+    name: str = Field(min_length=1, max_length=128)
+    sku: str = Field(default="E2", pattern=r"^E[0-4]$")
+
+
+class EdgeNodeOut(SentrixModel):
+    id: uuid.UUID
+    org_id: uuid.UUID
+    site_id: uuid.UUID
+    name: str
+    sku: str
+    hardware: dict[str, Any] = Field(default_factory=dict)
+    agent_version: str | None = None
+    model_bundle_version: str | None = None
+    ai_channel_capacity: int = 0
+    ai_channels_used: int = 0
+    is_online: bool = False
+    last_heartbeat_at: datetime | None = None
+    queue_depth: int = 0
+    cpu_pct: float | None = None
+    mem_pct: float | None = None
+    disk_pct: float | None = None
+    temperature_c: float | None = None
+    created_at: datetime
+
+
+class EdgeEnrollment(SentrixModel):
+    node_id: uuid.UUID
+    enrollment_token: str
+    bootstrap_url: str
+    qr_payload: str = Field(description="Encode as QR for 3-tap installer provisioning.")
+
+
+class EdgeHeartbeat(SentrixModel):
+    agent_version: str
+    model_bundle_version: str | None = None
+    cpu_pct: float | None = None
+    mem_pct: float | None = None
+    disk_pct: float | None = None
+    temperature_c: float | None = None
+    queue_depth: int = 0
+    ai_channels_active: int = 0
+    uptime_s: int | None = None
+
+
+# ------------------------------------------------------------- diagnostics
+class DiagnosticCheck(SentrixModel):
+    name: str
+    passed: bool
+    detail: str
+    latency_ms: float | None = None
+
+
+class ProbableCause(SentrixModel):
+    cause: str
+    confidence: str = Field(pattern="^(low|medium|high)$")
+    evidence: str
+
+
+class DiagnosticOut(SentrixModel):
+    """Grounded fault explanation — never generic advice."""
+
+    device_id: uuid.UUID
+    device_name: str
+    symptom: str
+    since: datetime | None = None
+    duration_human: str | None = None
+    checks: list[DiagnosticCheck] = Field(default_factory=list)
+    probable_causes: list[ProbableCause] = Field(default_factory=list)
+    recommended_actions: list[str] = Field(default_factory=list)
+    correlated_devices: list[str] = Field(
+        default_factory=list,
+        description="Other devices failing simultaneously — usually the real clue.",
+    )
+
+
+class TelemetryPoint(SentrixModel):
+    ts: datetime
+    reachable: bool | None = None
+    rtt_ms: float | None = None
+    packet_loss_pct: float | None = None
+    stream_fps: float | None = None
+    stream_bitrate_kbps: float | None = None
+    blur_score: float | None = None
+    disk_used_pct: float | None = None
+    temperature_c: float | None = None
+    ir_active: bool | None = None
+    recording_ok: bool | None = None
+
+
+class TelemetryBatch(SentrixModel):
+    device_id: uuid.UUID
+    channel_id: uuid.UUID | None = None
+    points: list[TelemetryPoint] = Field(max_length=1000)
+
+
+class MaintenancePredictionOut(SentrixModel):
+    id: uuid.UUID
+    device_id: uuid.UUID
+    device_name: str | None = None
+    channel_id: uuid.UUID | None = None
+    prediction_type: str
+    predicted_at: datetime
+    eta_days: float | None = None
+    confidence: float
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    recommended_action: str
+    est_cost_rupees: float | None = None
+    state: str = "open"
+
+
+class CompatibilityEntry(SentrixModel):
+    manufacturer: str
+    model: str
+    oem_lineage: str | None = None
+    kind: str
+    adapter_id: str
+    verified_caps: list[str] = Field(default_factory=list)
+    known_quirks: list[str] = Field(default_factory=list)
+    er_status: str = "unknown"
+    last_tested_at: date | None = None
+    notes: str | None = None

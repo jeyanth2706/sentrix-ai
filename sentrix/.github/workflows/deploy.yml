@@ -1,0 +1,75 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [staging, production]
+      image_tag:
+        description: Image tag (defaults to the commit SHA)
+        required: false
+        type: string
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # production requires approval
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v4
+        with: { version: v1.31.0 }
+
+      - name: Configure cluster access
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Confirm data residency
+        run: |
+          # A production deploy outside an Indian region would breach the
+          # residency commitment made to every customer. Fail loudly.
+          REGION=$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels.topology\.kubernetes\.io/region}')
+          echo "Cluster region: $REGION"
+          if [ "${{ inputs.environment }}" = "production" ]; then
+            case "$REGION" in
+              ap-south-*|*india*) echo "Residency OK" ;;
+              *) echo "::error::Production must run in an Indian region (got $REGION)"; exit 1 ;;
+            esac
+          fi
+
+      - name: Apply manifests
+        run: |
+          TAG="${{ inputs.image_tag || github.sha }}"
+          kubectl apply -f infra/k8s/00-namespace.yaml
+          kubectl apply -f infra/k8s/01-config.yaml
+          for svc in api ai web; do
+            kubectl -n sentrix set image deployment/sentrix-$svc \
+              $svc=ghcr.io/${{ github.repository_owner }}/sentrix-$svc:$TAG \
+              --record || kubectl apply -f infra/k8s/
+          done
+          kubectl apply -f infra/k8s/
+
+      - name: Wait for rollout
+        run: |
+          for svc in api ai web; do
+            kubectl -n sentrix rollout status deployment/sentrix-$svc --timeout=10m
+          done
+
+      - name: Smoke test
+        run: |
+          kubectl -n sentrix run smoke --rm -i --restart=Never \
+            --image=curlimages/curl:latest -- \
+            curl -fsS http://sentrix-api:8000/health | tee /dev/stderr | grep -q healthy
+
+      - name: Roll back on failure
+        if: failure()
+        run: |
+          for svc in api ai web; do
+            kubectl -n sentrix rollout undo deployment/sentrix-$svc || true
+          done
+          echo "::error::Deployment failed and was rolled back"

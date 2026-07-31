@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+
+body {
+  @apply bg-bg-base text-fg-primary antialiased;
+  font-feature-settings: 'tnum' 1;   /* tabular numerals: timestamps align */
+}
+
+/* Indic scripts need extra vertical room for conjuncts and vowel marks.
+   Never letter-space them — it breaks conjunct rendering. */
+:lang(ta), :lang(hi), :lang(te), :lang(kn), :lang(ml), :lang(mr), :lang(bn) {
+  line-height: 1.65;
+  letter-spacing: normal;
+}
+
+/* Minimum 48px touch targets. This audience is not all 25 years old. */
+@layer components {
+  .tap { @apply min-h-[48px] min-w-[48px]; }
+  .card { @apply bg-bg-raised border border-white/5 rounded-lg; }
+  .btn {
+    @apply tap inline-flex items-center justify-center gap-2 rounded-md px-4
+           text-sm font-medium transition-colors disabled:opacity-50;
+  }
+  .btn-primary { @apply btn bg-brand hover:bg-brand-deep text-white; }
+  .btn-ghost   { @apply btn border border-white/10 hover:bg-white/5 text-fg-primary; }
+  /* AI-generated content is always marked, everywhere, in purple. */
+  .ai-marked { @apply border-l-2 border-state-ai pl-3; }
+}

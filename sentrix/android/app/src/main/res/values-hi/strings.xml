@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SentriX AI</string>
+
+    <string name="nav_home">होम</string>
+    <string name="nav_live">लाइव</string>
+    <string name="nav_alerts">अलर्ट</string>
+    <string name="nav_ask">पूछें</string>
+    <string name="nav_more">और</string>
+
+    <string name="all_healthy">सभी कैमरे ठीक चल रहे हैं</string>
+    <string name="needs_attention">ध्यान देने की आवश्यकता</string>
+    <string name="diagnose">जाँच करें</string>
+    <string name="offline_retry">ऑफ़लाइन · पुनः प्रयास करें</string>
+
+    <string name="feedback_correct">सही</string>
+    <string name="feedback_wrong">गलत</string>
+    <string name="ask_placeholder">अपने कैमरों के बारे में कुछ भी पूछें</string>
+
+    <plurals name="cameras_offline">
+        <item quantity="one">%d कैमरे पर ध्यान दें</item>
+        <item quantity="other">%d कैमरों पर ध्यान दें</item>
+    </plurals>
+</resources>

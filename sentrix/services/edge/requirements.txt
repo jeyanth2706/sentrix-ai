@@ -1,0 +1,5 @@
+httpx>=0.28
+# Production adds:
+#   PyGObject + gstreamer   hardware-accelerated decode
+#   onnxruntime             local inference
+#   aiortc                  WebRTC egress

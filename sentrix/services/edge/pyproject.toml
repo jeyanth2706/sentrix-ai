@@ -1,0 +1,17 @@
+[project]
+name = "sentrix-edge"
+version = "1.0.0"
+description = "SentriX Edge Agent. A product of Gridvane AI Solutions."
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
+ignore = [
+    "E501",
+    "B007",    # `for _ in range(n)` used for repetition counts
+    "SIM105",  # explicit try/except is clearer around socket teardown
+]

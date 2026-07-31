@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SentriX AI</string>
+
+    <string name="nav_home">முகப்பு</string>
+    <string name="nav_live">நேரலை</string>
+    <string name="nav_alerts">எச்சரிக்கைகள்</string>
+    <string name="nav_ask">கேளுங்கள்</string>
+    <string name="nav_more">மேலும்</string>
+
+    <string name="all_healthy">அனைத்து கேமராக்களும் சரியாக இயங்குகின்றன</string>
+    <string name="needs_attention">கவனம் தேவை</string>
+    <string name="diagnose">பரிசோதிக்க</string>
+    <string name="offline_retry">இணைப்பு இல்லை · மீண்டும் முயற்சிக்க தட்டவும்</string>
+
+    <string name="feedback_correct">சரி</string>
+    <string name="feedback_wrong">தவறு</string>
+    <string name="ask_placeholder">உங்கள் கேமராக்கள் பற்றி எதையும் கேளுங்கள்</string>
+
+    <!-- Tamil plural rules differ from English; hardcoding a single form
+         would produce wrong grammar on every count. -->
+    <plurals name="cameras_offline">
+        <item quantity="one">%d கேமராவுக்கு கவனம் தேவை</item>
+        <item quantity="other">%d கேமராக்களுக்கு கவனம் தேவை</item>
+    </plurals>
+</resources>

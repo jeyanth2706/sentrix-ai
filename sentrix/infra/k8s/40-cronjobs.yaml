@@ -1,0 +1,59 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: usage-metering, namespace: sentrix}
+spec:
+  # 00:15 IST daily — capture the billing meters for the previous day.
+  schedule: "45 18 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: meter
+              image: ghcr.io/gridvane/sentrix-api:1.0.0
+              command: ["python", "-m", "app.workers.metering"]
+              envFrom:
+                - configMapRef: {name: sentrix-config}
+                - secretRef: {name: sentrix-secrets}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: retention-enforcement, namespace: sentrix}
+spec:
+  # Hourly. DPDP data minimisation is enforced by a job, not by a policy PDF.
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: retention
+              image: ghcr.io/gridvane/sentrix-api:1.0.0
+              command: ["python", "-m", "app.workers.retention"]
+              envFrom:
+                - configMapRef: {name: sentrix-config}
+                - secretRef: {name: sentrix-secrets}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: predictive-maintenance, namespace: sentrix}
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: predict
+              image: ghcr.io/gridvane/sentrix-api:1.0.0
+              command: ["python", "-m", "app.workers.predictions"]
+              envFrom:
+                - configMapRef: {name: sentrix-config}
+                - secretRef: {name: sentrix-secrets}

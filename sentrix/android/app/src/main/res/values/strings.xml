@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SentriX AI</string>
+    <string name="vendor">Gridvane AI Solutions</string>
+
+    <string name="nav_home">Home</string>
+    <string name="nav_live">Live</string>
+    <string name="nav_alerts">Alerts</string>
+    <string name="nav_ask">Ask</string>
+    <string name="nav_more">More</string>
+
+    <string name="all_healthy">All cameras healthy</string>
+    <string name="needs_attention">Needs attention</string>
+    <string name="diagnose">Diagnose</string>
+    <string name="offline_retry">Offline · tap to retry</string>
+
+    <!-- Feedback wording is deliberately plain: one tap, no jargon. -->
+    <string name="feedback_correct">Correct</string>
+    <string name="feedback_wrong">Wrong</string>
+    <string name="ask_placeholder">Ask anything about your cameras</string>
+
+    <plurals name="cameras_offline">
+        <item quantity="one">%d camera needs attention</item>
+        <item quantity="other">%d cameras need attention</item>
+    </plurals>
+</resources>

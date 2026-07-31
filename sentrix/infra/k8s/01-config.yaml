@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: sentrix-config, namespace: sentrix}
+data:
+  ENV: "prod"
+  LOG_LEVEL: "INFO"
+  LOG_JSON: "true"
+  API_V1_PREFIX: "/api/v1"
+  DATA_REGION: "ap-south-1"
+  ALLOW_CROSS_BORDER_DEFAULT: "false"
+  DEFAULT_TIMEZONE: "Asia/Kolkata"
+  SUPPORTED_LANGUAGES: "en,ta,hi,te,kn,ml,mr,bn"
+  GST_RATE: "18.0"
+  SUPPLIER_STATE: "TN"
+  METRICS_ENABLED: "true"
+  KAFKA_ENABLED: "true"
+  ALERT_BUDGET_PER_CAMERA_DAY: "40"
+---
+# Managed by External Secrets / Sealed Secrets in a real cluster.
+# Committed here as a template only — never with real values.
+apiVersion: v1
+kind: Secret
+metadata: {name: sentrix-secrets, namespace: sentrix}
+type: Opaque
+stringData:
+  SECRET_KEY: "REPLACE_VIA_EXTERNAL_SECRETS"
+  CREDENTIAL_MASTER_KEY: "REPLACE_VIA_KMS"
+  POSTGRES_PASSWORD: "REPLACE"
+  PAYMENT_KEY_ID: "REPLACE"
+  PAYMENT_KEY_SECRET: "REPLACE"
+  PAYMENT_WEBHOOK_SECRET: "REPLACE"
+  SMS_API_KEY: "REPLACE"
+  LLM_API_KEY: "REPLACE"

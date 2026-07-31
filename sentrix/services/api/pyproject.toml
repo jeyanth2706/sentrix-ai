@@ -1,0 +1,62 @@
+[project]
+name = "sentrix-api"
+version = "1.0.0"
+description = "SentriX AI — API service. A product of Gridvane AI Solutions."
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF", "ASYNC", "S"]
+ignore = [
+    "E501",    # line length is handled by the formatter
+    "B008",    # FastAPI Depends() in defaults is the documented pattern
+    "N818",    # our exception names read better without an Error suffix
+    "S101",    # asserts are used in tests
+    "RUF012",  # ClassVar annotations add noise on simple dicts
+    "S104",    # binding 0.0.0.0 is intentional inside a container
+    "C408",    # dict(...) reads better than {...} for wide keyword records
+    "RUF001",  # Indic script and the rupee sign are not "ambiguous" here
+    "RUF002",
+    "RUF003",
+    "E741",    # `l` is idiomatic for an invoice line in this codebase
+    "RUF005",  # explicit concatenation is clearer than unpacking in places
+    "ASYNC109",# our timeout params wrap asyncio.wait_for deliberately
+    "UP046",   # Generic[T] retained for Pydantic v2 compatibility
+    "S105",    # dev-only defaults in config; production values come from KMS
+    "S110",    # adapter probes record failures in the report, never raise
+    "SIM102",  # nested ifs kept where each branch documents a distinct rule
+    "SIM105",  # explicit try/except reads clearer around socket teardown
+    "B007",    # `for i in range(n)` used for repetition counts
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "N", "B"]
+"app/seed.py" = ["S311"]              # non-crypto randomness for demo data
+"app/services/skills.py" = ["S311"]   # deterministic simulation seeding
+"app/core/security.py" = ["S324"]     # SHA-1 only inside RFC 6238 TOTP
+"app/api/v1/endpoints/auth.py" = ["S324"]  # ditto: TOTP verification
+"app/adapters/onvif.py" = ["S314"]    # XML from LAN devices; parsers are fuzzed
+"app/adapters/discovery.py" = ["S314", "S110"]
+"app/adapters/base.py" = ["S110"]     # probe failures are recorded, not raised
+"app/services/copilot.py" = ["S105"]  # tool-name constants, not credentials
+"app/services/audit.py" = ["S105"]    # audit action names, not credentials
+"app/core/permissions.py" = ["S105"]  # permission strings, not credentials
+"app/models/enums.py" = ["S105"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_configs = true
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
