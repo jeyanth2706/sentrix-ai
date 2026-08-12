@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
@@ -16,9 +17,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
@@ -33,6 +39,9 @@ import dagger.hilt.android.AndroidEntryPoint
 import `in`.gridvane.sentrix.ui.alerts.AlertsScreen
 import `in`.gridvane.sentrix.ui.ask.AskScreen
 import `in`.gridvane.sentrix.ui.dashboard.DashboardScreen
+import `in`.gridvane.sentrix.ui.incidents.IncidentDetailScreen
+import `in`.gridvane.sentrix.ui.incidents.IncidentsScreen
+import `in`.gridvane.sentrix.ui.incidents.NotificationsScreen
 import `in`.gridvane.sentrix.ui.live.LiveScreen
 import `in`.gridvane.sentrix.ui.theme.SentrixTheme
 
@@ -111,7 +120,9 @@ fun SentrixApp() {
                 )
             }
             composable(Destination.LIVE.route) { LiveScreen() }
-            composable(Destination.ALERTS.route) { AlertsScreen() }
+            composable(Destination.ALERTS.route) {
+                AlertsHub(onOpenIncident = { id -> nav.navigate("incident/$id") })
+            }
             composable(Destination.ASK.route) { AskScreen() }
             composable(Destination.MORE.route) { MoreScreen() }
 
@@ -119,6 +130,38 @@ fun SentrixApp() {
             // tap on an alert opens the clip rather than the home screen.
             composable("diagnose/{deviceId}") { AlertsScreen() }
             composable("site/{siteId}") { LiveScreen() }
+            composable("incident/{incidentId}") { entry ->
+                val id = entry.arguments?.getString("incidentId").orEmpty()
+                IncidentDetailScreen(incidentId = id, onBack = { nav.popBackStack() })
+            }
+        }
+    }
+}
+
+/**
+ * The Alerts tab holds three related things a guard treats as one job: the
+ * incidents that need a decision, the raw detections behind them, and the
+ * inbox proving who was actually told.
+ */
+@Composable
+private fun AlertsHub(onOpenIncident: (String) -> Unit) {
+    var tab by remember { mutableIntStateOf(0) }
+    val titles = listOf("Incidents", "Inbox", "Detections")
+
+    Column(Modifier.fillMaxWidth()) {
+        TabRow(selectedTabIndex = tab) {
+            titles.forEachIndexed { index, title ->
+                Tab(
+                    selected = tab == index,
+                    onClick = { tab = index },
+                    text = { Text(title) },
+                )
+            }
+        }
+        when (tab) {
+            0 -> IncidentsScreen(onOpen = onOpenIncident)
+            1 -> NotificationsScreen(onOpenIncident = onOpenIncident)
+            else -> AlertsScreen()
         }
     }
 }
