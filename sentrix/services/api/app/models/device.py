@@ -151,6 +151,21 @@ class Device(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
     caps_effective: Mapped[list[str]] = mapped_column(JSONBType, default=list)
     caps_probed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     caps_notes: Mapped[list[str]] = mapped_column(JSONBType, default=list)
+    # Tri-state matrix: feature -> supported | unsupported | unknown, with the
+    # evidence behind each verdict. Distinct from caps_effective, which is a
+    # flat list and cannot express "we never managed to test this".
+    caps_matrix: Mapped[dict[str, Any]] = mapped_column(JSONBType, default=dict)
+
+    # --- brand and OEM identity -------------------------------------------
+    # Three separate fields on purpose. A customer who bought a "Prama" camera
+    # must keep seeing Prama on their invoice and dashboard even though the
+    # unit is a Hikvision OEM and is driven by the Hikvision adapter. Merging
+    # these into one column is how platforms end up telling a customer they
+    # bought something they did not.
+    brand_purchased: Mapped[str | None] = mapped_column(String(64))
+    brand_detected: Mapped[str | None] = mapped_column(String(64))
+    identification_confidence: Mapped[float | None] = mapped_column(Float)
+    identification_evidence: Mapped[dict[str, Any]] = mapped_column(JSONBType, default=dict)
 
     # credentials — AES-256-GCM envelope, per-tenant derived key
     cred_ciphertext: Mapped[str | None] = mapped_column(Text)

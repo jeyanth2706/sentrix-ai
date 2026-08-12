@@ -319,6 +319,123 @@ class EdgeEnrollment(SentrixModel):
     qr_payload: str = Field(description="Encode as QR for 3-tap installer provisioning.")
 
 
+class CapabilityFeatureOut(SentrixModel):
+    """One row of the capability matrix."""
+
+    label: str
+    group: str
+    state: str = Field(description="supported | unsupported | unknown. Never inferred from a port.")
+    source: str = Field(description="What produced the verdict: probe, platform, channel_metadata…")
+    note: str | None = None
+    essential: bool = False
+
+
+class CapabilityMatrixOut(SentrixModel):
+    features: dict[str, CapabilityFeatureOut]
+    summary: dict[str, int]
+    usable_for_ai: bool
+    blocking_gaps: list[str] = Field(default_factory=list)
+    quirks: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    adapter_id: str | None = None
+    probed_at: str | None = None
+    probe_performed: bool = Field(
+        default=False,
+        description="False means nothing was tested. Every feature reads 'unknown', "
+        "which is not the same as unsupported.",
+    )
+
+
+class BrandIdentityOut(SentrixModel):
+    """Brand as bought, brand as detected, and the OEM behind a rebadge."""
+
+    brand_purchased: str | None = None
+    brand_detected: str | None = None
+    oem_lineage: str | None = None
+    manufacturer: str | None = Field(default=None, description="What the customer is shown.")
+    model: str | None = None
+    adapter_id: str | None = None
+    identification_confidence: float | None = None
+    identification_evidence: dict[str, Any] = Field(default_factory=dict)
+    brand_conflict: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class VerifyCredentialsRequest(SentrixModel):
+    """Test credentials against a discovered device before onboarding it."""
+
+    site_id: uuid.UUID
+    ip_address: str
+    credentials: DeviceCredentialsIn
+    ports: dict[str, int] | None = None
+    node_id: uuid.UUID | None = Field(
+        default=None, description="Defaults to the site's edge node."
+    )
+
+
+class VerifyCredentialsResult(SentrixModel):
+    verified: bool
+    ip_address: str
+    identity: BrandIdentityOut | None = None
+    capabilities: CapabilityMatrixOut | None = None
+    channels_found: int = 0
+    channels: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    message: str
+
+
+class OnboardDeviceRequest(SentrixModel):
+    """Create a device from a completed, credential-verified probe."""
+
+    site_id: uuid.UUID
+    ip_address: str
+    credentials: DeviceCredentialsIn
+    display_name: str | None = None
+    purchased_brand: str | None = Field(
+        default=None,
+        description="The brand the customer bought. Never overwritten by detection.",
+    )
+    ports: dict[str, int] | None = None
+    node_id: uuid.UUID | None = None
+    channel_indexes: list[int] | None = Field(
+        default=None, description="Subset of channels to enable. All when omitted."
+    )
+    enable_ai: bool = False
+    ownership_affirmed: bool
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError(
+                "Confirm you are authorised to connect this device before onboarding it."
+            )
+        return v
+
+
+class OnboardDeviceResult(SentrixModel):
+    device_id: uuid.UUID
+    display_name: str
+    state: str
+    identity: BrandIdentityOut
+    capabilities: CapabilityMatrixOut
+    channels: list[ChannelOut] = Field(default_factory=list)
+    channels_created: int = 0
+    billing_synced: bool = False
+    credential_weak: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ConnectivityTestResult(SentrixModel):
+    device_id: uuid.UUID
+    reachable: bool
+    checked_at: datetime
+    channels_tested: int = 0
+    channels_ok: int = 0
+    details: list[dict[str, Any]] = Field(default_factory=list)
+    message: str
+
+
 class EdgeCommandResult(SentrixModel):
     """An edge node reporting the outcome of a queued command.
 

@@ -724,6 +724,7 @@ class EdgeAgent:
             if name == "discover":
                 result = await EdgeDiscoveryRunner(log).run(params)
             elif name in ("probe_device", "verify_credentials", "test_stream"):
+                params = await self._resolve_credentials(command_id, params)
                 result = await EdgeProbeRunner(log).run({**params, "kind": name})
             else:
                 raise ValueError(f"Unsupported command '{name}'.")
@@ -751,6 +752,36 @@ class EdgeAgent:
             elapsed_s=round(time.monotonic() - started, 1),
         )
         await self._report_command_result(command_id, cmd.get("job_id"), ok, result, error)
+
+    async def _resolve_credentials(
+        self, command_id: str | None, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Fetch the device password for a credentialled command.
+
+        The heartbeat deliberately does not carry passwords, so they never
+        appear in a proxy log or a captured heartbeat body. When the cloud
+        marks a command ``credentials_via: fetch``, the secret is collected
+        here over a separate authenticated call and kept only in memory for
+        the life of the probe.
+        """
+        if params.get("credentials_via") != "fetch" or not command_id:
+            return params
+        try:
+            async with self._client() as client:
+                resp = await client.get(f"/api/v1/edge/commands/{command_id}/credentials")
+            if resp.status_code != 200:
+                raise RuntimeError(f"credential fetch returned {resp.status_code}")
+            creds = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            log("command_credentials_unavailable", command_id=command_id, error=str(exc)[:160])
+            raise RuntimeError(
+                "The credentials for this request could not be retrieved from the "
+                "cloud. Try the connection test again."
+            ) from exc
+        merged = dict(params)
+        merged["username"] = creds.get("username") or params.get("username") or ""
+        merged["password"] = creds.get("password") or ""
+        return merged
 
     async def _report_command_result(
         self,

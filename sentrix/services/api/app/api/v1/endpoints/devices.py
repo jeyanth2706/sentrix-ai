@@ -29,7 +29,6 @@ from app.api.deps import (
 )
 from app.core.exceptions import (
     CapabilityUnsupported,
-    Conflict,
     DeviceUnreachable,
     NotFound,
     ValidationFailed,
@@ -38,16 +37,24 @@ from app.core.logging import get_logger
 from app.core.permissions import Permission
 from app.core.security import credential_cipher
 from app.models.device import Channel, Device, DeviceModel
-from app.models.enums import DeviceKind, DeviceState, ERStatus, Transport
+from app.models.enums import (
+    DeviceState,
+    EdgeCommandKind,
+    EdgeCommandStatus,
+    ERStatus,
+)
 from app.schemas.common import JobAccepted, OkResponse, Page
 from app.schemas.device import (
     AdapterInfo,
     AutoConfigureRequest,
     AutoConfigureResult,
+    BrandIdentityOut,
     CapabilitiesOut,
+    CapabilityMatrixOut,
     ChannelOut,
     ChannelUpdate,
     CompatibilityEntry,
+    ConnectivityTestResult,
     DeviceCreate,
     DeviceIdentityOut,
     DeviceOut,
@@ -56,16 +63,32 @@ from app.schemas.device import (
     DiscoveryRequest,
     EdgeDiscoveryRequest,
     ERCompliance,
+    OnboardDeviceRequest,
+    OnboardDeviceResult,
     StreamProfileOut,
+    VerifyCredentialsRequest,
+    VerifyCredentialsResult,
 )
 from app.services.audit import AuditAction, AuditService
 from app.services.billing import BillingService
+from app.services.capabilities import build_matrix, unknown_matrix
+from app.services.device_identity import resolve_identity
+from app.services.device_provisioning import DeviceProvisioningService
 from app.services.discovery import DiscoveryJobService, DiscoverySource
+from app.services.edge_commands import EdgeCommandService
 from app.services.edge_discovery import EdgeDiscoveryService
 from app.services.health import HealthService
+from app.services.onboarding import OnboardingService
 
 log = get_logger(__name__)
 router = APIRouter()
+
+# How long an interactive installer request waits for the site's edge node.
+# The node collects work on its heartbeat, so anything shorter than a
+# heartbeat interval would time out on a perfectly healthy site.
+EDGE_POLL_INTERVAL_S = 1.0
+EDGE_VERIFY_TIMEOUT_S = 45.0
+EDGE_PROBE_TIMEOUT_S = 90.0
 
 WEAK_PASSWORDS = {
     "admin",
@@ -441,100 +464,28 @@ async def auto_configure_device(
             ],
         ) from exc
 
-    existing = (
-        await db.execute(
-            select(Device).where(
-                and_(
-                    Device.site_id == payload.site_id,
-                    Device.ip_address == payload.ip_address,
-                    Device.deleted_at.is_(None),
-                )
-            )
-        )
-    ).scalar_one_or_none()
-    if existing:
-        raise Conflict(
-            f"A device at {payload.ip_address} is already managed at this site "
-            f"('{existing.display_name}')."
-        )
-
     identity = result.get("identity") or {}
     caps = result.get("capabilities") or {}
     channels = result.get("channels") or []
 
-    device = Device(
+    # Creation goes through the shared onboarding service rather than being
+    # written out again here: duplicate persistence is how the direct path
+    # and the edge path drift until one of them stops metering or stops
+    # auditing.
+    device, _created, _summary = await OnboardingService(db).create_from_probe(
         org_id=org_id,
         site_id=payload.site_id,
-        display_name=payload.display_name
-        or identity.get("model")
-        or f"{result['manufacturer']} {payload.ip_address}",
-        kind=DeviceKind.NVR if len(channels) > 1 else DeviceKind.IP_CAMERA,
-        manufacturer=result["manufacturer"],
-        model=identity.get("model"),
-        oem_lineage=identity.get("oem_lineage"),
-        firmware=identity.get("firmware"),
-        serial_number=identity.get("serial"),
-        mac_address=identity.get("mac"),
-        ip_address=payload.ip_address,
-        ports=payload.ports or {"http": 80, "rtsp": 554},
-        adapter_id=result["adapter_id"],
-        adapter_version=result["adapter_version"],
-        transport=Transport.ONVIF if "onvif" in result["adapter_id"] else Transport.RTSP,
-        quirks=result.get("quirks", []),
-        caps_declared=caps.get("declared", []),
-        caps_effective=caps.get("effective", []),
-        caps_probed_at=datetime.now(UTC),
-        caps_notes=caps.get("notes", []),
-        cred_username=payload.credentials.username,
-        cred_ciphertext=credential_cipher.encrypt(payload.credentials.password, str(org_id)),
-        cred_rotated_at=datetime.now(UTC),
-        cred_is_weak=payload.credentials.password.lower() in WEAK_PASSWORDS,
-        state=DeviceState.ACTIVE if caps.get("effective") else DeviceState.DEGRADED,
-        state_changed_at=datetime.now(UTC),
-        last_seen_at=datetime.now(UTC),
-        installed_by=user.id,
-        installed_at=date.today(),
-        er_status=ERStatus.UNKNOWN,
-    )
-    db.add(device)
-    await db.flush()
-
-    for ch in channels:
-        db.add(
-            Channel(
-                org_id=org_id,
-                site_id=payload.site_id,
-                device_id=device.id,
-                channel_index=ch["index"],
-                display_name=ch.get("name") or f"Channel {ch['index'] + 1}",
-                main_stream=ch.get("main_stream"),
-                sub_stream=ch.get("sub_stream"),
-                is_ptz=ch.get("is_ptz", False),
-                has_audio=ch.get("has_audio", False),
-            )
-        )
-
-    await AuditService(db).record(
-        AuditAction.DEVICE_CREATED,
-        org_id=org_id,
+        ip=payload.ip_address,
+        probe=result,
+        username=payload.credentials.username,
+        password=payload.credentials.password,
+        display_name=payload.display_name,
+        purchased_brand=None,
+        ports=payload.ports,
+        edge_node_id=None,
         actor_id=user.id,
-        resource_type="device",
-        resource_id=device.id,
-        site_id=payload.site_id,
-        meta={
-            "ip": payload.ip_address,
-            "manufacturer": result["manufacturer"],
-            "adapter": result["adapter_id"],
-            "channels": len(channels),
-            "ownership_affirmed": payload.ownership_affirmed,
-            "oem_lineage": identity.get("oem_lineage"),
-        },
+        ownership_affirmed=payload.ownership_affirmed,
     )
-    await db.flush()
-    await BillingService(db).sync_subscription_quantities(payload.site_id)
-
-    if device.cred_is_weak:
-        log.warning("weak_device_credentials", device_id=str(device.id))
 
     return AutoConfigureResult(
         device_id=device.id,
@@ -774,6 +725,27 @@ async def probe_device(
     d.caps_probed_at = report.probed_at
     d.caps_notes = report.notes
     d.quirks = report.quirks
+    # Keep the installer-facing matrix in step with the raw capability lists;
+    # otherwise the two views of the same device drift apart after a re-probe.
+    chan_rows = list(
+        (
+            await db.execute(
+                select(Channel).where(
+                    and_(Channel.device_id == d.id, Channel.deleted_at.is_(None))
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    d.caps_matrix = build_matrix(
+        report.as_dict(),
+        channels=[
+            {"index": c.channel_index, "is_ptz": c.is_ptz, "has_audio": c.has_audio}
+            for c in chan_rows
+        ],
+        adapter_id=d.adapter_id,
+    )
     d.last_seen_at = datetime.now(UTC)
     d.state = DeviceState.ACTIVE if report.effective else DeviceState.DEGRADED
     d.state_changed_at = datetime.now(UTC)
@@ -869,6 +841,481 @@ async def delete_device(
     return OkResponse(
         message=f"{d.display_name} removed. Recorded footage is retained under "
         "your configured retention policy."
+    )
+
+
+# ------------------------------------------------------- installer flow
+# The sequence an installer walks through on site: verify credentials on the
+# edge, review what the device can actually do, onboard it, then confirm the
+# stream really comes up. Each step is a separate call so the app can show
+# progress and so a failure names the step that failed.
+
+
+async def _await_command(
+    db: Any, command_id: uuid.UUID, node: Any, *, timeout_s: float
+) -> Any:
+    """Wait for an edge command to finish, or give up honestly.
+
+    The node collects work on its heartbeat, so the round trip is at best a
+    heartbeat interval. Rather than make the installer poll a job for a
+    single-device action, the request waits — but never silently forever, and
+    a timeout is reported as "no answer yet", not as failure.
+    """
+    svc = EdgeCommandService(db)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        await asyncio.sleep(EDGE_POLL_INTERVAL_S)
+        # The node completes the command on a different connection, so the
+        # row must be re-read rather than served from this session's identity
+        # map.
+        await db.commit()
+        cmd = await svc.get_for_node(command_id, node)
+        if cmd is None:
+            return None
+        if cmd.status in (str(EdgeCommandStatus.SUCCEEDED), str(EdgeCommandStatus.FAILED)):
+            return cmd
+    return None
+
+
+def _identity_out(resolved: dict[str, Any]) -> BrandIdentityOut:
+    return BrandIdentityOut(**{k: resolved.get(k) for k in BrandIdentityOut.model_fields})
+
+
+@router.post(
+    "/devices/verify-credentials",
+    response_model=VerifyCredentialsResult,
+    dependencies=[
+        Depends(RequirePermission(Permission.DEVICE_CREATE)),
+        Depends(RateLimit(20)),
+    ],
+    summary="Test credentials against a discovered device",
+)
+async def verify_device_credentials(
+    payload: VerifyCredentialsRequest,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> VerifyCredentialsResult:
+    """Log in to the camera before creating anything.
+
+    Runs on the site's edge node, because the camera is on private address
+    space the cloud cannot route to. The password is encrypted with the
+    tenant key before it is queued and is never written to the database in
+    plaintext, returned, or logged.
+
+    A failure here is the single most common onboarding problem — usually a
+    factory password that was changed — so the result distinguishes "wrong
+    credentials" from "device did not answer".
+    """
+    await verify_site_access(db, payload.site_id, user, org_id)
+
+    disco = EdgeDiscoveryService(db)
+    node = await disco.select_node(payload.site_id, org_id, payload.node_id)
+    if not disco.node_is_reachable(node):
+        raise DeviceUnreachable(
+            f"The edge node at this site ({node.name}) has not checked in recently, "
+            "so it cannot test this camera right now.",
+            hints=[
+                "Confirm the appliance is powered on and has internet access.",
+                "Credentials cannot be tested from the cloud — the camera is on "
+                "the site's private network by design.",
+            ],
+        )
+
+    cmd = await DeviceProvisioningService(db).queue_credentialled(
+        node=node,
+        kind=EdgeCommandKind.VERIFY_CREDENTIALS,
+        ip=payload.ip_address,
+        username=payload.credentials.username,
+        password=payload.credentials.password,
+        ports=payload.ports,
+        probe_capabilities=True,
+        requested_by=user.id,
+    )
+    command_id = cmd.id
+    await db.commit()
+
+    finished = await _await_command(db, command_id, node, timeout_s=EDGE_VERIFY_TIMEOUT_S)
+
+    if finished is None:
+        return VerifyCredentialsResult(
+            verified=False,
+            ip_address=payload.ip_address,
+            message=(
+                "The edge node has not reported back yet. This usually means it is "
+                "between check-ins; try again in a few seconds."
+            ),
+            errors=["edge_timeout"],
+        )
+
+    if finished.status == str(EdgeCommandStatus.FAILED):
+        return VerifyCredentialsResult(
+            verified=False,
+            ip_address=payload.ip_address,
+            message=finished.error or "The device could not be reached or rejected the login.",
+            errors=[finished.error or "probe_failed"],
+        )
+
+    probe = finished.result or {}
+    identity = probe.get("identity") or {}
+    caps = probe.get("capabilities") or {}
+    channels = probe.get("channels") or []
+    errors = [str(e)[:300] for e in (probe.get("errors") or [])]
+
+    # Authentication is judged on evidence, not on the absence of an error:
+    # a device that answered identity or channel questions let us in.
+    authed = bool(identity.get("manufacturer") or identity.get("model") or channels or caps)
+
+    resolved = resolve_identity(
+        purchased_brand=None,
+        detected_brand=identity.get("manufacturer") or probe.get("manufacturer"),
+        evidence=probe.get("evidence") or {},
+        adapter_id=probe.get("adapter_id"),
+        model=identity.get("model"),
+        oem_lineage=identity.get("oem_lineage"),
+    )
+    matrix = build_matrix(caps or None, channels=channels, adapter_id=probe.get("adapter_id"))
+
+    if authed:
+        message = (
+            f"Signed in successfully. Found {len(channels) or 1} channel"
+            f"{'s' if len(channels) != 1 else ''} on this "
+            f"{resolved.get('manufacturer') or 'device'}."
+        )
+    else:
+        message = (
+            "The device answered but did not accept these credentials, or it "
+            "exposes nothing over a supported protocol."
+        )
+
+    return VerifyCredentialsResult(
+        verified=authed,
+        ip_address=payload.ip_address,
+        identity=_identity_out(resolved),
+        capabilities=CapabilityMatrixOut(**matrix),
+        channels_found=len(channels),
+        channels=channels,
+        errors=errors,
+        message=message,
+    )
+
+
+@router.post(
+    "/devices/onboard",
+    response_model=OnboardDeviceResult,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[
+        Depends(RequirePermission(Permission.DEVICE_CREATE)),
+        Depends(RateLimit(20)),
+    ],
+    summary="Onboard a verified device (probe, create, channels, billing)",
+)
+async def onboard_device(
+    payload: OnboardDeviceRequest,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> OnboardDeviceResult:
+    """The commit step of the installer flow.
+
+    Re-probes through the edge node rather than trusting a client-supplied
+    capability list — the app cannot be the source of truth for what a camera
+    can do — then creates the device and its channels, records the audit
+    entry, and updates the billing meter in one transaction.
+
+    The brand the customer bought is preserved even when the hardware
+    identifies itself as its OEM parent: a Godrej unit built by Hikvision
+    stays a Godrej unit on screen and on the invoice.
+    """
+    await verify_site_access(db, payload.site_id, user, org_id)
+
+    onboarding = OnboardingService(db)
+    # Fail before spending a probe round trip on a duplicate.
+    await onboarding.check_available(payload.site_id, payload.ip_address)
+
+    disco = EdgeDiscoveryService(db)
+    node = await disco.select_node(payload.site_id, org_id, payload.node_id)
+    if not disco.node_is_reachable(node):
+        raise DeviceUnreachable(
+            f"The edge node at this site ({node.name}) is not checked in, so this "
+            "device cannot be onboarded right now.",
+            hints=["The device must be verified from the site network before it is added."],
+        )
+
+    cmd = await DeviceProvisioningService(db).queue_credentialled(
+        node=node,
+        kind=EdgeCommandKind.PROBE_DEVICE,
+        ip=payload.ip_address,
+        username=payload.credentials.username,
+        password=payload.credentials.password,
+        ports=payload.ports,
+        probe_capabilities=True,
+        requested_by=user.id,
+    )
+    command_id = cmd.id
+    await db.commit()
+
+    finished = await _await_command(db, command_id, node, timeout_s=EDGE_PROBE_TIMEOUT_S)
+    if finished is None:
+        raise DeviceUnreachable(
+            "The edge node did not report back in time, so nothing was created.",
+            hints=["Try again once the appliance has checked in."],
+        )
+    if finished.status == str(EdgeCommandStatus.FAILED):
+        raise DeviceUnreachable(
+            finished.error or "The device could not be probed, so it was not onboarded."
+        )
+
+    probe = finished.result or {}
+    device, rows, summary = await onboarding.create_from_probe(
+        org_id=org_id,
+        site_id=payload.site_id,
+        ip=payload.ip_address,
+        probe=probe,
+        username=payload.credentials.username,
+        password=payload.credentials.password,
+        display_name=payload.display_name,
+        purchased_brand=payload.purchased_brand,
+        ports=payload.ports,
+        edge_node_id=node.id,
+        actor_id=user.id,
+        ownership_affirmed=payload.ownership_affirmed,
+        channel_indexes=payload.channel_indexes,
+    )
+    matrix = summary["capability_matrix"]
+    resolved = summary["identity"]
+
+    warnings: list[str] = []
+    if payload.enable_ai:
+        if matrix.get("usable_for_ai"):
+            for r in rows:
+                r.ai_enabled = True
+        else:
+            # Turning AI on for a device with no working video would create a
+            # camera that is billed for analysis it cannot receive.
+            warnings.append(
+                "AI was not enabled: no working video stream was confirmed on this "
+                "device. Enable it once the stream is verified."
+            )
+    warnings.extend(matrix.get("blocking_gaps") or [])
+    if device.cred_is_weak:
+        warnings.append(
+            "This device is using a widely known default password. Change it on the "
+            "device and update it here."
+        )
+
+    # Billing was already synced inside the onboarding service, which owns
+    # that step for every creation path.
+    await db.flush()
+
+    return OnboardDeviceResult(
+        device_id=device.id,
+        display_name=device.display_name,
+        state=str(device.state),
+        identity=_identity_out(resolved),
+        capabilities=CapabilityMatrixOut(**matrix),
+        channels=[ChannelOut.model_validate(r) for r in rows],
+        channels_created=len(rows),
+        billing_synced=True,
+        credential_weak=bool(device.cred_is_weak),
+        warnings=warnings,
+    )
+
+
+@router.get(
+    "/devices/{device_id}/capabilities",
+    response_model=CapabilityMatrixOut,
+    dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
+    summary="Capability matrix for a device",
+)
+async def get_device_capabilities(
+    device_id: uuid.UUID, db: DbSession, org_id: OrgId
+) -> CapabilityMatrixOut:
+    """What this device can actually do, feature by feature.
+
+    Every feature reads ``supported``, ``unsupported`` or ``unknown``.
+    ``unknown`` means it was never successfully tested and is never quietly
+    downgraded to ``unsupported`` — an untested feature and a missing one are
+    different facts, and only one of them is worth arguing with a customer
+    about.
+    """
+    d = await db.get(Device, device_id)
+    if not d or d.deleted_at or d.org_id != org_id:
+        raise NotFound(f"Device {device_id} not found.")
+
+    if d.caps_matrix:
+        return CapabilityMatrixOut(**d.caps_matrix)
+
+    # Older devices onboarded before the matrix existed: derive it from the
+    # stored probe rather than reporting nothing.
+    if d.caps_probed_at or d.caps_effective:
+        matrix = build_matrix(
+            {
+                "declared": d.caps_declared or [],
+                "effective": d.caps_effective or [],
+                "quirks": d.quirks or [],
+                "notes": d.caps_notes or [],
+                "probed_at": d.caps_probed_at.isoformat() if d.caps_probed_at else None,
+                "probes": [],
+            },
+            channels=[],
+            adapter_id=d.adapter_id,
+        )
+        return CapabilityMatrixOut(**matrix)
+
+    return CapabilityMatrixOut(**unknown_matrix(d.adapter_id))
+
+
+@router.post(
+    "/devices/{device_id}/test-connectivity",
+    response_model=ConnectivityTestResult,
+    dependencies=[
+        Depends(RequirePermission(Permission.DEVICE_CONTROL)),
+        Depends(RateLimit(30)),
+    ],
+    summary="Test live connectivity for an onboarded device",
+)
+async def test_device_connectivity(
+    device_id: uuid.UUID, db: DbSession, org_id: OrgId, user: CurrentUserDep
+) -> ConnectivityTestResult:
+    """Confirm the stream really comes up, from the site network.
+
+    Run after onboarding and whenever a camera is reported black. Uses the
+    credentials already stored for the device, so the installer does not have
+    to re-enter them, and reports per-channel results because on an NVR one
+    dead input among sixteen is the usual failure.
+    """
+    d = await db.get(Device, device_id)
+    if not d or d.deleted_at or d.org_id != org_id:
+        raise NotFound(f"Device {device_id} not found.")
+
+    now = datetime.now(UTC)
+    channel_rows = list(
+        (
+            await db.execute(
+                select(Channel).where(
+                    and_(Channel.device_id == device_id, Channel.deleted_at.is_(None))
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    if not d.edge_node_id:
+        raise ValidationFailed(
+            f"{d.display_name} is not bound to an edge node, so its stream cannot "
+            "be tested from the camera network.",
+            hints=["Assign the device to the edge node installed at its site."],
+        )
+
+    disco = EdgeDiscoveryService(db)
+    node = await disco.select_node(d.site_id, org_id, d.edge_node_id)
+    if not disco.node_is_reachable(node):
+        return ConnectivityTestResult(
+            device_id=device_id,
+            reachable=False,
+            checked_at=now,
+            channels_tested=0,
+            channels_ok=0,
+            message=(
+                f"The edge node at this site ({node.name}) is offline, so the stream "
+                "could not be tested. This says nothing about the camera itself."
+            ),
+        )
+
+    if not (d.cred_ciphertext and d.cred_username):
+        raise ValidationFailed(
+            f"No stored credentials for {d.display_name}, so its stream cannot be tested.",
+            hints=["Re-run credential verification for this device."],
+        )
+    try:
+        password = credential_cipher.decrypt(d.cred_ciphertext, str(org_id))
+    except Exception as exc:
+        raise ValidationFailed(
+            f"The stored credentials for {d.display_name} could not be read.",
+            hints=["Re-enter the device password to repair the stored credential."],
+        ) from exc
+
+    cmd = await DeviceProvisioningService(db).queue_credentialled(
+        node=node,
+        kind=EdgeCommandKind.TEST_STREAM,
+        ip=d.ip_address or "",
+        username=d.cred_username,
+        password=password,
+        ports=d.ports or None,
+        probe_capabilities=False,
+        extra={"device_id": str(device_id)},
+        requested_by=user.id,
+    )
+    command_id = cmd.id
+    await db.commit()
+
+    finished = await _await_command(db, command_id, node, timeout_s=EDGE_VERIFY_TIMEOUT_S)
+    if finished is None:
+        return ConnectivityTestResult(
+            device_id=device_id,
+            reachable=False,
+            checked_at=now,
+            channels_tested=len(channel_rows),
+            channels_ok=0,
+            message="The edge node has not reported back yet. Try again shortly.",
+        )
+    if finished.status == str(EdgeCommandStatus.FAILED):
+        d.state = DeviceState.OFFLINE
+        d.state_changed_at = now
+        return ConnectivityTestResult(
+            device_id=device_id,
+            reachable=False,
+            checked_at=now,
+            channels_tested=len(channel_rows),
+            channels_ok=0,
+            message=finished.error or f"{d.display_name} did not respond.",
+        )
+
+    probe = finished.result or {}
+    probed_channels = probe.get("channels") or []
+    details: list[dict[str, Any]] = []
+    ok_count = 0
+    for ch in probed_channels:
+        stream = ch.get("main_stream") or ch.get("sub_stream")
+        works = bool(stream and (stream.get("uri") if isinstance(stream, dict) else stream))
+        ok_count += 1 if works else 0
+        details.append(
+            {
+                "channel_index": ch.get("index"),
+                "name": ch.get("name"),
+                "stream_available": works,
+            }
+        )
+
+    reachable = bool(probed_channels) or not probe.get("errors")
+    d.last_seen_at = now
+    d.state = DeviceState.ACTIVE if ok_count else DeviceState.DEGRADED
+    d.state_changed_at = now
+    await db.flush()
+
+    if ok_count and ok_count == len(details):
+        message = f"{d.display_name} is reachable and all {ok_count} channels are streaming."
+    elif ok_count:
+        message = (
+            f"{d.display_name} is reachable, but only {ok_count} of {len(details)} "
+            "channels returned a stream."
+        )
+    else:
+        message = (
+            f"{d.display_name} answered, but no channel returned a usable stream. "
+            "Check that the camera inputs are connected and licensed."
+        )
+
+    return ConnectivityTestResult(
+        device_id=device_id,
+        reachable=reachable,
+        checked_at=now,
+        channels_tested=len(details),
+        channels_ok=ok_count,
+        details=details,
+        message=message,
     )
 
 

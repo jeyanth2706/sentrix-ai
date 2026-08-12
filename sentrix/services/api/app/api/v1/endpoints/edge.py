@@ -41,6 +41,7 @@ from app.schemas.device import (
     TelemetryBatch,
 )
 from app.services.audit import AuditService
+from app.services.device_provisioning import DeviceProvisioningService
 from app.services.edge_commands import EdgeCommandService
 from app.services.edge_discovery import EdgeDiscoveryService
 
@@ -309,6 +310,41 @@ async def submit_command_result(
 
 
 @router.get(
+    "/edge/commands/{command_id}/credentials",
+    summary="Fetch the credentials for a queued command (called by the node)",
+)
+async def fetch_command_credentials(
+    command_id: uuid.UUID, db: DbSession, node: EdgeNodeDep
+) -> dict[str, Any]:
+    """Hand the device password to the node that must use it.
+
+    Credentials are stored encrypted in the command payload and are never
+    included in the heartbeat response, so they do not end up in request
+    logs, database dumps, or an operator's view of the queue. The node
+    fetches them here instead: authenticated with its own token, scoped to a
+    single command it owns, and only while that command is still live.
+    """
+    svc = EdgeCommandService(db)
+    cmd = await svc.get_for_node(command_id, node)
+    if cmd is None:
+        raise NotFound("Command not found for this node.")
+    if cmd.status in (str(EdgeCommandStatus.SUCCEEDED), str(EdgeCommandStatus.FAILED)):
+        raise NotFound("This command has already been completed.")
+    if cmd.expires_at and cmd.expires_at < datetime.now(UTC):
+        raise NotFound("This command has expired.")
+
+    creds = DeviceProvisioningService(db).reveal_for_node(cmd)
+    # Deliberately not audited with the value, and never logged.
+    log.info(
+        "edge_command_credentials_fetched",
+        command_id=str(cmd.id),
+        node_id=str(node.id),
+        kind=cmd.kind,
+    )
+    return creds
+
+
+@router.get(
     "/edge/nodes/{node_id}/commands",
     response_model=list[EdgeCommandOut],
     dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
@@ -337,7 +373,13 @@ async def list_node_commands(
         .scalars()
         .all()
     )
-    return [EdgeCommandOut.model_validate(r) for r in rows]
+    out: list[EdgeCommandOut] = []
+    for r in rows:
+        item = EdgeCommandOut.model_validate(r)
+        # Never expose credential material to an operator view, even encrypted.
+        item.payload = DeviceProvisioningService.redact(item.payload)
+        out.append(item)
+    return out
 
 
 @router.get("/edge/config", summary="Pull the channel and skill configuration for this site")
