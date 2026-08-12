@@ -6,7 +6,12 @@
  * `hints`, because a security operator needs the next action, not a code.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
+// Default to a same-origin relative path: nginx (production) and the Next
+// rewrite in next.config.js (development) both forward /api/* to the control
+// plane. A hardcoded localhost origin only ever works on the developer's own
+// machine — it breaks the moment the dashboard is served from anywhere else.
+// NEXT_PUBLIC_API_URL still overrides it for a genuinely split-origin deploy.
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? '';
 const V1 = `${API_URL}/api/v1`;
 
 export interface Problem {

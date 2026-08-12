@@ -195,7 +195,7 @@ services:
       dockerfile: Dockerfile
     container_name: sentrix-web
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
+      API_PROXY_TARGET: http://api:8000
       NODE_ENV: production
     ports: ["3000:3000"]
     depends_on:
