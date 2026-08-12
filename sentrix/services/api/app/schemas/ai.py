@@ -264,6 +264,18 @@ class IncidentComment(SentrixModel):
     attachments: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class TimelineEntryOut(SentrixModel):
+    """One step in the causal chain, assembled from the real tables."""
+
+    at: datetime
+    kind: Literal["event", "incident", "notification", "comment", "action", "resolution"]
+    title: str
+    detail: str | None = None
+    actor_id: uuid.UUID | None = None
+    ref_id: uuid.UUID | None = None
+    meta: dict[str, Any] | None = None
+
+
 # ------------------------------------------------------------------ search
 class SearchScope(SentrixModel):
     site_ids: list[uuid.UUID] | None = None

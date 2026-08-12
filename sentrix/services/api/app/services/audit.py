@@ -68,6 +68,22 @@ class AuditAction:
     COPILOT_QUERY = "copilot.query"
     COPILOT_ACTION = "copilot.action"
     EVENT_FEEDBACK = "event.feedback"
+    # incidents — the operator-action half of the event value chain
+    INCIDENT_CREATED = "incident.created"
+    INCIDENT_CORRELATED = "incident.correlated"
+    INCIDENT_UPDATED = "incident.updated"
+    INCIDENT_ACKNOWLEDGED = "incident.acknowledged"
+    INCIDENT_INVESTIGATING = "incident.investigating"
+    INCIDENT_ASSIGNED = "incident.assigned"
+    INCIDENT_ESCALATED = "incident.escalated"
+    INCIDENT_RESOLVED = "incident.resolved"
+    INCIDENT_CLOSED = "incident.closed"
+    INCIDENT_DISMISSED = "incident.dismissed"
+    INCIDENT_REOPENED = "incident.reopened"
+    INCIDENT_COMMENTED = "incident.commented"
+    # notifications
+    NOTIFICATION_READ = "notification.read"
+    NOTIFICATION_READ_ALL = "notification.read_all"
     # compliance
     DPIA_CREATED = "compliance.dpia.created"
     DPIA_REVOKED = "compliance.dpia.revoked"

@@ -261,6 +261,21 @@ class Notification(Base, UUIDMixin):
     read_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     failed_reason: Mapped[str | None] = mapped_column(Text)
     provider_ref: Mapped[str | None] = mapped_column(String(128))
+
+    # ------------------------------------------------------------ delivery
+    # Lifecycle: queued → sent → delivered, or → failed / provider_not_configured.
+    # "provider_not_configured" is a first-class outcome, not a silent success:
+    # in a security product a notification that was never really sent must be
+    # visibly distinguishable from one that was.
+    status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(32))
+    attempts: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    next_retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    # Dedupe key: one logical alert per user per channel. Unique, so a replayed
+    # ingest cannot notify the same person twice for the same event.
+    dedupe_key: Mapped[str | None] = mapped_column(String(160), unique=True)
+
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), nullable=False, default=datetime.utcnow
     )
@@ -268,4 +283,6 @@ class Notification(Base, UUIDMixin):
     __table_args__ = (
         Index("ix_notifications_org_user", "org_id", "user_id", "created_at"),
         Index("ix_notifications_unread", "user_id", "read_at"),
+        # Drives the delivery worker's claim query.
+        Index("ix_notifications_dispatch", "status", "next_retry_at"),
     )

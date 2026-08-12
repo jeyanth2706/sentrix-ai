@@ -171,6 +171,12 @@ class Track(Base, UUIDMixin):
 
     __tablename__ = "tracks"
 
+    # Provenance. Unique so a store-and-forward replay of the same event
+    # cannot index the same person twice and inflate a count.
+    event_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID(), ForeignKey("events.id", ondelete="CASCADE"), unique=True
+    )
+
     t_start: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     t_end: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     org_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)

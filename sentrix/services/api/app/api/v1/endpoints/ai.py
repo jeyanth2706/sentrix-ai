@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
@@ -20,8 +21,14 @@ from app.api.deps import (
     require_gated_skill_authorisation,
 )
 from app.core.config import settings
-from app.core.exceptions import NotFound, ValidationFailed
+from app.core.exceptions import Forbidden, NotFound, ValidationFailed
 from app.core.logging import get_logger
+from app.core.metrics import (
+    EVENT_PROCESSING_LATENCY,
+    EVENTS_DUPLICATE,
+    EVENTS_INGESTED,
+    NOTIFICATIONS_SUPPRESSED,
+)
 from app.core.permissions import GATED_SKILLS, Permission
 from app.models.ai import ChannelSkill, Event, Incident, IncidentComment, Skill
 from app.models.device import Channel
@@ -43,6 +50,7 @@ from app.schemas.ai import (
     SimulationRequest,
     SimulationResult,
     SkillOut,
+    TimelineEntryOut,
 )
 from app.schemas.ai import (
     IncidentComment as IncidentCommentIn,
@@ -51,11 +59,25 @@ from app.schemas.common import OkResponse, Page
 from app.services.audit import AuditAction, AuditService
 from app.services.billing import BillingService
 from app.services.copilot import CopilotService
+from app.services.correlation import CorrelationService
+from app.services.incidents import IncidentService
+from app.services.notifications import NotificationService
 from app.services.search import SearchService
 from app.services.skills import CALIBRATION_HOURS, SkillService
+from app.services.tracks import TrackIndexService
 
 log = get_logger(__name__)
 router = APIRouter()
+
+
+def _enforce_site_scope(user: Any, site_id: uuid.UUID) -> None:
+    """A site-scoped operator must not read an incident from another site.
+
+    Tenant isolation is already handled by ``org_id``; this is the second,
+    finer boundary that keeps a franchise manager out of a sibling branch.
+    """
+    if user.site_scope is not None and str(site_id) not in [str(s) for s in user.site_scope]:
+        raise Forbidden("Your access does not include this site.")
 
 CONFIDENCE_LABELS = [
     (0.90, "very likely"),
@@ -485,20 +507,41 @@ async def list_events(
 async def ingest_events(payload: EventBatch, db: DbSession, org_id: OrgId) -> dict[str, Any]:
     """Called by the edge agent. Every event carries a client-generated
     idempotency key so a store-and-forward replay after reconnection cannot
-    create duplicates."""
-    accepted, duplicates = 0, 0
+    create duplicates.
+
+    The full value chain runs here — persist → correlate → index → notify —
+    but *delivery does not*. Notifications are created in a ``queued`` state
+    and the delivery worker drains them. The edge agent must never wait on an
+    SMS gateway to acknowledge its batch: a slow provider would push back on
+    ingest and start dropping detections, which is the one failure a security
+    system may not have.
+    """
+    accepted, duplicates, rejected = 0, 0, 0
+    incidents_created, incidents_correlated, tracks_indexed, notifications = 0, 0, 0, 0
     svc = SkillService(db)
+    correlator = CorrelationService(db)
+    indexer = TrackIndexService(db)
+    notifier = NotificationService(db)
 
     for ev in payload.events:
+        started = perf_counter()
+        outcome = "accepted"
+
         dupe = (
             await db.execute(select(Event.id).where(Event.idempotency_key == ev.idempotency_key))
         ).scalar_one_or_none()
         if dupe:
             duplicates += 1
+            EVENTS_DUPLICATE.inc()
+            EVENT_PROCESSING_LATENCY.labels("duplicate").observe(perf_counter() - started)
             continue
 
+        # Ownership check. An edge node authenticated for org A must not be
+        # able to write an event onto org B's camera by guessing a channel id.
         ch = await db.get(Channel, ev.channel_id)
-        if not ch or ch.org_id != org_id:
+        if not ch or ch.org_id != org_id or ch.deleted_at is not None:
+            rejected += 1
+            EVENT_PROCESSING_LATENCY.labels("rejected").observe(perf_counter() - started)
             continue
 
         cs = (
@@ -512,45 +555,93 @@ async def ingest_events(payload: EventBatch, db: DbSession, org_id: OrgId) -> di
             )
         ).scalar_one_or_none()
 
-        # Alert-budget guardrail: silence beats noise. A muted app is a
-        # churned customer, so we stop notifying rather than keep shouting.
-        notify = True
+        # Roll the daily counter over before the policy layer reads it.
+        # ``notified`` records whether this event was allowed to raise an
+        # alert; the notification service decides who actually hears about it.
+        within_budget = True
         if cs:
-            if not await svc.check_alert_budget(cs):
-                notify = False
-            else:
-                cs.alerts_today += 1
+            within_budget = await svc.check_alert_budget(cs)
 
-        db.add(
-            Event(
-                occurred_at=ev.occurred_at,
-                org_id=org_id,
-                site_id=ch.site_id,
-                channel_id=ev.channel_id,
-                channel_name=ch.display_name,
-                skill_id=ev.skill_id,
-                skill_version=ev.skill_version,
-                detected_at=datetime.now(UTC),
-                severity=ev.severity,
-                confidence=ev.confidence,
-                verified_by_vlm=ev.verified_by_vlm,
-                explanation=ev.explanation,
-                object_class=ev.object_class,
-                object_count=ev.object_count,
-                attributes=ev.attributes,
-                zone_name=ev.zone_name,
-                thumb_key=ev.thumb_key,
-                clip_key=ev.clip_key,
-                clip_duration_s=ev.clip_duration_s,
-                model_ids=ev.model_ids,
-                idempotency_key=ev.idempotency_key,
-                notified=notify,
-            )
+        event = Event(
+            occurred_at=ev.occurred_at,
+            org_id=org_id,
+            site_id=ch.site_id,
+            channel_id=ev.channel_id,
+            channel_name=ch.display_name,
+            skill_id=ev.skill_id,
+            skill_version=ev.skill_version,
+            detected_at=datetime.now(UTC),
+            severity=ev.severity,
+            confidence=ev.confidence,
+            verified_by_vlm=ev.verified_by_vlm,
+            explanation=ev.explanation,
+            object_class=ev.object_class,
+            object_count=ev.object_count,
+            attributes=ev.attributes,
+            zone_name=ev.zone_name,
+            thumb_key=ev.thumb_key,
+            clip_key=ev.clip_key,
+            clip_duration_s=ev.clip_duration_s,
+            model_ids=ev.model_ids,
+            idempotency_key=ev.idempotency_key,
+            notified=False,
         )
+        db.add(event)
+        await db.flush()  # assigns event.id, needed by correlation and tracks
         accepted += 1
+        EVENTS_INGESTED.labels(ev.skill_id, str(ev.severity)).inc()
+
+        # 1. Correlate into an incident (or deliberately into nothing).
+        result = await correlator.correlate(event)
+        if result.created:
+            incidents_created += 1
+        elif result.correlated:
+            incidents_correlated += 1
+
+        # 2. Project into the searchable track index. This happens for every
+        #    event, including informational ones that never raise an incident —
+        #    "show me vehicles at the entrance yesterday" must find them.
+        if await indexer.index_event(event) is not None:
+            tracks_indexed += 1
+
+        # 3. Notification policy. Only escalated events reach a human, and
+        #    only if every guardrail agrees.
+        if result.incident is not None and within_budget:
+            decision = await notifier.notify_incident(
+                result.incident,
+                event,
+                channel_skill=cs,
+                is_new_incident=result.created or result.escalated,
+            )
+            notifications += decision.count
+            if decision.count:
+                event.notified = True
+        elif result.incident is not None and not within_budget:
+            outcome = "budget_exhausted"
+            NOTIFICATIONS_SUPPRESSED.labels("alert_budget_exhausted").inc()
+
+        EVENT_PROCESSING_LATENCY.labels(outcome).observe(perf_counter() - started)
 
     await db.flush()
-    return {"accepted": accepted, "duplicates": duplicates, "total": len(payload.events)}
+    log.info(
+        "events_ingested",
+        org_id=str(org_id),
+        accepted=accepted,
+        duplicates=duplicates,
+        rejected=rejected,
+        incidents_created=incidents_created,
+        notifications=notifications,
+    )
+    return {
+        "accepted": accepted,
+        "duplicates": duplicates,
+        "rejected": rejected,
+        "total": len(payload.events),
+        "incidents_created": incidents_created,
+        "incidents_correlated": incidents_correlated,
+        "tracks_indexed": tracks_indexed,
+        "notifications_queued": notifications,
+    }
 
 
 @router.post(
@@ -651,31 +742,78 @@ async def update_incident(
     org_id: OrgId,
     user: CurrentUserDep,
 ) -> IncidentOut:
-    inc = await db.get(Incident, incident_id)
-    if not inc or inc.org_id != org_id:
+    svc = IncidentService(db)
+    inc = await svc.get(incident_id, org_id)
+    if not inc:
         raise NotFound(f"Incident {incident_id} not found.")
+    _enforce_site_scope(user, inc.site_id)
 
     data = payload.model_dump(exclude_unset=True)
-    now = datetime.now(UTC)
-    if (new_state := data.get("state")) and new_state != inc.state:
-        if new_state == IncidentState.ACKNOWLEDGED:
-            inc.acknowledged_by, inc.acknowledged_at = user.id, now
-        elif new_state in (IncidentState.RESOLVED, IncidentState.CLOSED):
-            inc.resolved_by, inc.resolved_at = user.id, now
-    for k, v in data.items():
-        setattr(inc, k, v)
-
-    await AuditService(db).record(
-        "incident.updated",
-        org_id=org_id,
-        actor_id=user.id,
-        resource_type="incident",
-        resource_id=incident_id,
-        site_id=inc.site_id,
-        meta=data,
-    )
-    await db.flush()
+    inc = await svc.apply(inc, data, actor_id=user.id, org_id=org_id)
     return IncidentOut.model_validate(inc)
+
+
+@router.get(
+    "/incidents/{incident_id}",
+    response_model=IncidentOut,
+    dependencies=[Depends(RequirePermission(Permission.INCIDENT_READ))],
+    summary="Get one incident",
+)
+async def get_incident(
+    incident_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> IncidentOut:
+    inc = await IncidentService(db).get(incident_id, org_id)
+    if not inc:
+        raise NotFound(f"Incident {incident_id} not found.")
+    _enforce_site_scope(user, inc.site_id)
+    return IncidentOut.model_validate(inc)
+
+
+@router.get(
+    "/incidents/{incident_id}/timeline",
+    response_model=list[TimelineEntryOut],
+    dependencies=[Depends(RequirePermission(Permission.INCIDENT_READ))],
+    summary="Full causal timeline: event → incident → notification → action → resolution",
+)
+async def incident_timeline(
+    incident_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> list[TimelineEntryOut]:
+    svc = IncidentService(db)
+    inc = await svc.get(incident_id, org_id)
+    if not inc:
+        raise NotFound(f"Incident {incident_id} not found.")
+    _enforce_site_scope(user, inc.site_id)
+    return [TimelineEntryOut.model_validate(e, from_attributes=True) for e in await svc.timeline(inc)]
+
+
+@router.get(
+    "/incidents/{incident_id}/events",
+    response_model=list[EventOut],
+    dependencies=[Depends(RequirePermission(Permission.INCIDENT_READ))],
+    summary="Events correlated into this incident",
+)
+async def incident_events(
+    incident_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> list[EventOut]:
+    inc = await IncidentService(db).get(incident_id, org_id)
+    if not inc:
+        raise NotFound(f"Incident {incident_id} not found.")
+    _enforce_site_scope(user, inc.site_id)
+
+    stmt = select(Event).where(Event.incident_id == incident_id)
+    if user.camera_deny:
+        stmt = stmt.where(Event.channel_id.notin_([uuid.UUID(str(c)) for c in user.camera_deny]))
+    rows = (await db.execute(stmt.order_by(Event.occurred_at.asc()).limit(200))).scalars().all()
+    return [_to_event_out(e) for e in rows]
 
 
 @router.post(
