@@ -1,0 +1,52 @@
+---
+# Notification dispatcher.
+#
+# Deliberately a Deployment, not a CronJob: the other workers are periodic
+# batch jobs, but alert delivery is a continuous drain loop. A CronJob on the
+# tightest schedule Kubernetes allows would still add up to a minute of
+# latency to a critical alert, which defeats the point of the alert.
+#
+# Single replica on purpose. Delivery is idempotent via the dedupe key and
+# the row-level status transition, but one replica keeps ordering predictable
+# and avoids paying for lock contention we do not yet need. Scale out only
+# after measuring queue depth.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sentrix-notification-worker
+  namespace: sentrix
+  labels: {app: sentrix-notification-worker}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: sentrix-notification-worker}
+  template:
+    metadata:
+      labels: {app: sentrix-notification-worker}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: dispatcher
+          image: ghcr.io/gridvane/sentrix-api:1.0.0
+          command: ["python", "-m", "app.workers.notifications"]
+          envFrom:
+            - configMapRef: {name: sentrix-config}
+            - secretRef: {name: sentrix-secrets}
+          env:
+            - {name: POSTGRES_HOST, value: postgres.sentrix.svc.cluster.local}
+            - {name: REDIS_URL, value: "redis://redis.sentrix.svc.cluster.local:6379/0"}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits:   {cpu: 500m, memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+      terminationGracePeriodSeconds: 30

@@ -130,6 +130,25 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
+  # Delivery must not happen inside the ingest request, so a worker drains the
+  # queue out of band. Without this container running locally, notifications
+  # stay 'queued' forever — which is the honest outcome, not a silent drop.
+  notification-worker:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: sentrix-notification-worker
+    env_file: [.env]
+    environment:
+      POSTGRES_HOST: postgres
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres: {condition: service_healthy}
+      api: {condition: service_healthy}
+    command: ["python", "-m", "app.workers.notifications"]
+    logging: *default-logging
+    restart: unless-stopped
+
   ai:
     build:
       context: ./services/ai
