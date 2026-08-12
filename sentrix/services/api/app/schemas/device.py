@@ -319,6 +319,82 @@ class EdgeEnrollment(SentrixModel):
     qr_payload: str = Field(description="Encode as QR for 3-tap installer provisioning.")
 
 
+class EdgeCommandResult(SentrixModel):
+    """An edge node reporting the outcome of a queued command.
+
+    Posted back over the node-token-authenticated result endpoint. The agent
+    never returns credentials here — only what it observed.
+    """
+
+    command_id: uuid.UUID
+    ok: bool
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = Field(default=None, max_length=1000)
+    duration_ms: int | None = None
+
+
+class EdgeCommandOut(SentrixModel):
+    id: uuid.UUID
+    node_id: uuid.UUID
+    kind: str
+    status: str
+    job_id: uuid.UUID | None = None
+    attempts: int = 0
+    created_at: datetime
+    dispatched_at: datetime | None = None
+    completed_at: datetime | None = None
+    error: str | None = None
+
+
+class EdgeDiscoveryRequest(SentrixModel):
+    """Ask an edge node to scan the camera network it sits on.
+
+    The cloud cannot reach RFC1918 address space at a customer site, so this
+    is the only discovery path that works in production. ``node_id`` is
+    optional: with one node at the site the choice is unambiguous.
+    """
+
+    node_id: uuid.UUID | None = None
+    subnets: list[str] | None = Field(
+        default=None,
+        max_length=4,
+        description="CIDR blocks. Defaults to the node's own local subnets.",
+    )
+    targets: list[str] | None = Field(
+        default=None,
+        max_length=256,
+        description="Explicit IPs or hostnames, for sites where scanning is not permitted.",
+    )
+    use_ws_discovery: bool = True
+    port_scan: bool = True
+    probe_capabilities: bool = Field(
+        default=True,
+        description="Run real UDAL capability probes rather than inferring from open ports.",
+    )
+    ownership_affirmed: bool = Field(
+        description="Required. You must be authorised to scan this network."
+    )
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError(
+                "Network discovery requires an explicit affirmation that you are "
+                "authorised to scan the target network."
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _needs_a_target(self) -> EdgeDiscoveryRequest:
+        if not self.use_ws_discovery and not self.subnets and not self.targets:
+            raise ValueError(
+                "Provide subnets or targets, or enable WS-Discovery — otherwise "
+                "there is nothing to scan."
+            )
+        return self
+
+
 class EdgeHeartbeat(SentrixModel):
     agent_version: str
     model_bundle_version: str | None = None

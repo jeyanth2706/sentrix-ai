@@ -28,10 +28,12 @@ from app.core.logging import get_logger
 from app.core.permissions import Permission
 from app.core.security import create_token, decode_token
 from app.models.ai import ChannelSkill
-from app.models.device import Channel, Device, DeviceTelemetry, EdgeNode
-from app.models.enums import DeviceState
+from app.models.device import Channel, Device, DeviceTelemetry, EdgeCommand, EdgeNode
+from app.models.enums import DeviceState, EdgeCommandKind, EdgeCommandStatus
 from app.schemas.common import OkResponse
 from app.schemas.device import (
+    EdgeCommandOut,
+    EdgeCommandResult,
     EdgeEnrollment,
     EdgeHeartbeat,
     EdgeNodeCreate,
@@ -39,6 +41,8 @@ from app.schemas.device import (
     TelemetryBatch,
 )
 from app.services.audit import AuditService
+from app.services.edge_commands import EdgeCommandService
+from app.services.edge_discovery import EdgeDiscoveryService
 
 log = get_logger(__name__)
 router = APIRouter()
@@ -250,12 +254,90 @@ async def heartbeat(payload: EdgeHeartbeat, db: DbSession, node: EdgeNodeDep) ->
             }
         )
 
+    # Queued work (discovery, probes, credential verification) is merged into
+    # the same array. The advisory commands above are recomputed every poll
+    # and safe to lose; these are persisted rows that must not be.
+    queued = await EdgeCommandService(db).claim_for_node(node)
+    commands.extend(EdgeCommandService.to_wire(c) for c in queued)
+
     return {
         "acknowledged_at": now.isoformat(),
         "next_heartbeat_s": 15,
         "commands": commands,
         "config_version": node.model_bundle_version or "2026.07",
     }
+
+
+@router.post(
+    "/edge/commands/result",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Return the outcome of a queued command",
+)
+async def submit_command_result(
+    payload: EdgeCommandResult, db: DbSession, node: EdgeNodeDep
+) -> dict[str, Any]:
+    """The acknowledgement half of the command channel.
+
+    Before this existed, commands were fire-and-forget: nothing recorded
+    whether a node ran the work or what it found. Discovery results arrive
+    here and are folded into the job the installer is polling.
+
+    Scoped to the node that owns the command, not merely to the organisation,
+    so one site's node cannot acknowledge or read another site's work.
+    """
+    svc = EdgeCommandService(db)
+    cmd = await svc.get_for_node(payload.command_id, node)
+    if cmd is None:
+        raise NotFound("Command not found for this node.")
+
+    if cmd.status in (str(EdgeCommandStatus.SUCCEEDED), str(EdgeCommandStatus.FAILED)):
+        # Duplicate acknowledgement after a retried upload. Idempotent.
+        return {"accepted": True, "duplicate": True, "status": cmd.status}
+
+    await svc.complete(cmd, ok=payload.ok, result=payload.result, error=payload.error)
+
+    if cmd.kind == str(EdgeCommandKind.DISCOVER) and cmd.job_id:
+        await EdgeDiscoveryService(db).ingest_results(
+            job_id=cmd.job_id,
+            node=node,
+            ok=payload.ok,
+            result=payload.result,
+            error=payload.error,
+        )
+
+    return {"accepted": True, "duplicate": False, "status": cmd.status}
+
+
+@router.get(
+    "/edge/nodes/{node_id}/commands",
+    response_model=list[EdgeCommandOut],
+    dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
+    summary="Inspect the command queue for a node",
+)
+async def list_node_commands(
+    node_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    limit: int = 50,
+) -> list[EdgeCommandOut]:
+    """Operator view of queued/dispatched work — used when an installer
+    reports that a scan 'did nothing'."""
+    node = await db.get(EdgeNode, node_id)
+    if not node or node.org_id != org_id:
+        raise NotFound(f"Edge node {node_id} not found in this organisation.")
+    rows = list(
+        (
+            await db.execute(
+                select(EdgeCommand)
+                .where(EdgeCommand.node_id == node_id)
+                .order_by(EdgeCommand.created_at.desc())
+                .limit(min(limit, 200))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [EdgeCommandOut.model_validate(r) for r in rows]
 
 
 @router.get("/edge/config", summary="Pull the channel and skill configuration for this site")

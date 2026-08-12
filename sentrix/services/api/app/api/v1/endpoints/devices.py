@@ -54,12 +54,14 @@ from app.schemas.device import (
     DeviceUpdate,
     DiagnosticOut,
     DiscoveryRequest,
+    EdgeDiscoveryRequest,
     ERCompliance,
     StreamProfileOut,
 )
 from app.services.audit import AuditAction, AuditService
 from app.services.billing import BillingService
 from app.services.discovery import DiscoveryJobService, DiscoverySource
+from app.services.edge_discovery import EdgeDiscoveryService
 from app.services.health import HealthService
 
 log = get_logger(__name__)
@@ -311,6 +313,81 @@ async def _run_discovery(
     except Exception as exc:
         await jobs.fail(job_id, str(exc))
         log.exception("discovery_failed", job_id=job_id)
+
+
+@router.post(
+    "/sites/{site_id}/edge-discovery",
+    response_model=JobAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(RequirePermission(Permission.DEVICE_CREATE)),
+        Depends(RateLimit(10)),
+    ],
+    summary="Run discovery on the site's edge node",
+)
+async def start_edge_discovery(
+    site_id: uuid.UUID,
+    payload: EdgeDiscoveryRequest,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> JobAccepted:
+    """Discovery that works at a real customer site.
+
+    Cameras live on private address space the cloud cannot route to, so the
+    scan is queued for the site's edge node and collected on its next
+    heartbeat. Poll the returned job for progress and findings.
+    """
+    await verify_site_access(db, site_id, user, org_id)
+
+    svc = EdgeDiscoveryService(db)
+    node = await svc.select_node(site_id, org_id, payload.node_id)
+    job = await svc.start(
+        org_id=org_id,
+        site_id=site_id,
+        node=node,
+        subnets=payload.subnets,
+        targets=payload.targets,
+        use_ws_discovery=payload.use_ws_discovery,
+        port_scan=payload.port_scan,
+        probe_capabilities=payload.probe_capabilities,
+        requested_by=user.id,
+    )
+    job_id = uuid.UUID(job["job_id"])
+
+    await AuditService(db).record(
+        AuditAction.DISCOVERY_STARTED,
+        org_id=org_id,
+        actor_id=user.id,
+        resource_type="site",
+        resource_id=site_id,
+        site_id=site_id,
+        meta={
+            "source": "edge",
+            "edge_node_id": str(node.id),
+            "subnets": payload.subnets,
+            "targets_count": len(payload.targets or []),
+            "ownership_affirmed": payload.ownership_affirmed,
+            "job_id": str(job_id),
+        },
+    )
+
+    return JobAccepted(job_id=job_id, poll_url=f"/api/v1/discovery/{job_id}")
+
+
+@router.get(
+    "/sites/{site_id}/discovery-jobs",
+    dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
+    summary="List recent discovery jobs for a site",
+)
+async def list_discovery_jobs(
+    site_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    user: CurrentUserDep,
+) -> list[dict[str, Any]]:
+    await verify_site_access(db, site_id, user, org_id)
+    return await DiscoveryJobService().list_for_org(org_id, site_id=site_id)
 
 
 @router.get("/discovery/{job_id}", summary="Poll a discovery job")

@@ -33,6 +33,23 @@ class DeviceState(StrEnum):
     DECOMMISSIONED = "decommissioned"
 
 
+class EdgeCommandKind(StrEnum):
+    """Work the cloud can hand to an edge node over the heartbeat channel."""
+
+    DISCOVER = "discover"
+    PROBE_DEVICE = "probe_device"
+    VERIFY_CREDENTIALS = "verify_credentials"
+    TEST_STREAM = "test_stream"
+
+
+class EdgeCommandStatus(StrEnum):
+    PENDING = "pending"
+    DISPATCHED = "dispatched"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    EXPIRED = "expired"
+
+
 class Transport(StrEnum):
     ONVIF = "onvif"
     RTSP = "rtsp"

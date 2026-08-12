@@ -39,6 +39,7 @@ from app.models.device import (
     Device,
     DeviceModel,
     DeviceTelemetry,
+    EdgeCommand,
     EdgeNode,
     MaintenancePrediction,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "Device",
     "DeviceModel",
     "DeviceTelemetry",
+    "EdgeCommand",
     "EdgeNode",
     "Event",
     "Incident",

@@ -177,8 +177,10 @@ services:
   # included here so the full loop can be exercised locally.
   edge:
     build:
-      context: ./services/edge
-      dockerfile: Dockerfile
+      # Context is the repo root so the image can ship the UDAL adapter
+      # package alongside the agent (see services/edge/Dockerfile).
+      context: .
+      dockerfile: services/edge/Dockerfile
     container_name: sentrix-edge
     environment:
       SENTRIX_API: http://api:8000
