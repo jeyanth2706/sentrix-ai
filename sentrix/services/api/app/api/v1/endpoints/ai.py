@@ -708,12 +708,35 @@ async def list_incidents(
     page: PaginationDep,
     state: Annotated[str | None, Query()] = None,
     severity: Annotated[str | None, Query()] = None,
+    site_id: Annotated[uuid.UUID | None, Query()] = None,
+    channel_id: Annotated[uuid.UUID | None, Query()] = None,
+    since: Annotated[datetime | None, Query()] = None,
+    until: Annotated[datetime | None, Query()] = None,
 ) -> Page[IncidentOut]:
     stmt = select(Incident).where(Incident.org_id == org_id)
     if state:
         stmt = stmt.where(Incident.state == state)
     if severity:
         stmt = stmt.where(Incident.severity == severity)
+    if site_id:
+        # Ask for a site you cannot see and you get a 403, not an empty list —
+        # an empty list would imply the site exists and is quiet.
+        _enforce_site_scope(user, site_id)
+        stmt = stmt.where(Incident.site_id == site_id)
+    if channel_id:
+        # ``channels`` is a JSON array of the cameras that contributed. It is
+        # small (one incident spans a handful of cameras), so a correlated
+        # EXISTS against events is clearer and more portable than JSON
+        # containment operators that differ between Postgres and SQLite.
+        stmt = stmt.where(
+            select(Event.id)
+            .where(and_(Event.incident_id == Incident.id, Event.channel_id == channel_id))
+            .exists()
+        )
+    if since:
+        stmt = stmt.where(Incident.last_event_at >= since)
+    if until:
+        stmt = stmt.where(Incident.first_event_at <= until)
     if user.site_scope is not None:
         stmt = stmt.where(Incident.site_id.in_([uuid.UUID(str(s)) for s in user.site_scope]))
     rows = list(

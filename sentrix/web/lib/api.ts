@@ -259,6 +259,78 @@ export interface Diagnostic {
   correlated_devices: string[];
 }
 
+export interface Incident {
+  id: string;
+  org_id: string;
+  site_id: string;
+  reference: string;
+  title: string;
+  summary?: string | null;
+  severity: string;
+  state: string;
+  event_count: number;
+  first_event_at: string;
+  last_event_at: string;
+  channels: string[];
+  assignee_id?: string | null;
+  acknowledged_at?: string | null;
+  resolved_at?: string | null;
+  resolution_note?: string | null;
+  escalation_level: number;
+  legal_hold: boolean;
+  created_at: string;
+}
+
+export interface TimelineEntry {
+  at: string;
+  kind: 'event' | 'incident' | 'notification' | 'comment' | 'action' | 'resolution';
+  title: string;
+  detail?: string | null;
+  actor_id?: string | null;
+  ref_id?: string | null;
+  meta?: Record<string, unknown> | null;
+}
+
+export interface IncidentEvent {
+  id: string;
+  channel_id: string;
+  channel_name?: string | null;
+  skill_id: string;
+  occurred_at: string;
+  severity: string;
+  confidence: number;
+  confidence_label?: string | null;
+  object_class?: string | null;
+  zone_name?: string | null;
+  explanation?: string | null;
+  media?: Record<string, unknown> | null;
+}
+
+export interface Notification {
+  id: string;
+  channel: string;
+  title: string;
+  body?: string | null;
+  severity: string;
+  deep_link?: string | null;
+  thumb_url?: string | null;
+  event_id?: string | null;
+  incident_id?: string | null;
+  /**
+   * Real delivery state, including `provider_not_configured`. It is shown to
+   * the operator rather than hidden: believing an alert went out when it did
+   * not is worse than knowing it did not.
+   */
+  status: string;
+  provider?: string | null;
+  attempts: number;
+  sent_at?: string | null;
+  delivered_at?: string | null;
+  read_at?: string | null;
+  failed_reason?: string | null;
+  created_at: string;
+}
+
 export interface Page<T> {
   data: T[];
   next_cursor?: string | null;
@@ -320,6 +392,31 @@ export const api = {
       ),
     setSkill: (channelId: string, skillId: string, payload: unknown) =>
       put(`/channels/${channelId}/skills/${skillId}`, payload),
+  },
+  incidents: {
+    list: (params?: Record<string, string>) =>
+      get<Page<Incident>>(`/incidents${params ? `?${new URLSearchParams(params)}` : ''}`),
+    get: (id: string) => get<Incident>(`/incidents/${id}`),
+    timeline: (id: string) => get<TimelineEntry[]>(`/incidents/${id}/timeline`),
+    events: (id: string) => get<IncidentEvent[]>(`/incidents/${id}/events`),
+    update: (id: string, payload: Record<string, unknown>) =>
+      patch<Incident>(`/incidents/${id}`, payload),
+    acknowledge: (id: string) => patch<Incident>(`/incidents/${id}`, { state: 'acknowledged' }),
+    investigate: (id: string) => patch<Incident>(`/incidents/${id}`, { state: 'investigating' }),
+    resolve: (id: string, resolution_note?: string) =>
+      patch<Incident>(`/incidents/${id}`, { state: 'resolved', resolution_note }),
+    dismiss: (id: string, resolution_note?: string) =>
+      patch<Incident>(`/incidents/${id}`, { state: 'false_positive', resolution_note }),
+    assign: (id: string, assignee_id: string) =>
+      patch<Incident>(`/incidents/${id}`, { assignee_id }),
+  },
+  notifications: {
+    list: (params?: Record<string, string>) =>
+      get<Page<Notification>>(`/notifications${params ? `?${new URLSearchParams(params)}` : ''}`),
+    get: (id: string) => get<Notification>(`/notifications/${id}`),
+    counts: () => get<{ unread: number; total: number }>('/notifications/counts'),
+    markRead: (id: string) => post<Notification>(`/notifications/${id}/read`),
+    markAllRead: () => post<{ updated: number }>('/notifications/read-all'),
   },
   billing: {
     plans: () => get<unknown[]>('/billing/plans'),
@@ -395,4 +492,67 @@ export function gradeColour(grade: string): string {
     { A: 'text-state-ok', B: 'text-brand', C: 'text-state-warn',
       D: 'text-state-error', F: 'text-state-crit' }[grade] ?? 'text-fg-muted'
   );
+}
+
+/** Severity drives colour everywhere; keep one definition. */
+export function severityColour(severity: string): string {
+  return (
+    {
+      critical: 'text-state-crit',
+      high: 'text-state-error',
+      medium: 'text-state-warn',
+      low: 'text-brand',
+      info: 'text-fg-muted',
+    }[severity] ?? 'text-fg-muted'
+  );
+}
+
+export function severityBadge(severity: string): string {
+  return (
+    {
+      critical: 'bg-state-crit/15 text-state-crit border-state-crit/30',
+      high: 'bg-state-error/15 text-state-error border-state-error/30',
+      medium: 'bg-state-warn/15 text-state-warn border-state-warn/30',
+      low: 'bg-brand/15 text-brand border-brand/30',
+      info: 'bg-fg-muted/10 text-fg-muted border-fg-muted/25',
+    }[severity] ?? 'bg-fg-muted/10 text-fg-muted border-fg-muted/25'
+  );
+}
+
+/**
+ * Plain English for a delivery status. `provider_not_configured` is stated
+ * outright: the operator must know the alert never left the building.
+ */
+export function deliveryLabel(status: string): string {
+  return (
+    {
+      queued: 'Queued',
+      sent: 'Sent',
+      delivered: 'Delivered',
+      failed: 'Failed',
+      provider_not_configured: 'Not sent - no provider configured',
+    }[status] ?? status
+  );
+}
+
+export function stateLabel(state: string): string {
+  return (
+    {
+      new: 'New',
+      acknowledged: 'Acknowledged',
+      investigating: 'Investigating',
+      resolved: 'Resolved',
+      false_positive: 'Dismissed',
+      closed: 'Closed',
+    }[state] ?? state
+  );
+}
+
+/** Short relative time for list rows; absolute IST stays available on hover. */
+export function timeAgo(iso: string): string {
+  const secs = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (secs < 60) return 'just now';
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+  return `${Math.floor(secs / 86400)}d ago`;
 }
