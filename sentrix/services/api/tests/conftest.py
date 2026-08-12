@@ -19,10 +19,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.core.database import Base, get_db
+from app.core.shared_state import MemoryStore, set_store
 from app.main import app
 from app.models import Plan
 from app.services.billing import DEFAULT_PLANS
 from app.services.skills import SkillService
+
+
+@pytest.fixture(autouse=True)
+def fresh_shared_state():
+    """Give every test its own shared store.
+
+    Discovery jobs and rate-limit windows live in the shared store; without a
+    reset they would leak across tests and make rate-limit assertions depend
+    on execution order.
+    """
+    set_store(MemoryStore())
+    yield
+    set_store(None)
 
 
 @pytest.fixture(scope="session")

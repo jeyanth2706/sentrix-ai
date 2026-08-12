@@ -110,6 +110,7 @@ services:
     environment:
       POSTGRES_HOST: postgres
       REDIS_URL: redis://redis:6379/0
+      REDIS_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
       S3_ENDPOINT: http://minio:9000
       AI_SERVICE_URL: http://ai:8100
@@ -142,6 +143,7 @@ services:
     environment:
       POSTGRES_HOST: postgres
       REDIS_URL: redis://redis:6379/0
+      REDIS_ENABLED: "true"
     depends_on:
       postgres: {condition: service_healthy}
       api: {condition: service_healthy}

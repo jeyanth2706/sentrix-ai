@@ -59,13 +59,11 @@ from app.schemas.device import (
 )
 from app.services.audit import AuditAction, AuditService
 from app.services.billing import BillingService
+from app.services.discovery import DiscoveryJobService, DiscoverySource
 from app.services.health import HealthService
 
 log = get_logger(__name__)
 router = APIRouter()
-
-# In-memory job store. Redis-backed in production.
-_discovery_jobs: dict[str, dict[str, Any]] = {}
 
 WEAK_PASSWORDS = {
     "admin",
@@ -213,18 +211,16 @@ async def start_discovery(
     that affirmation is written to the audit log.
     """
     await verify_site_access(db, site_id, user, org_id)
-    job_id = uuid.uuid4()
 
-    _discovery_jobs[str(job_id)] = {
-        "job_id": str(job_id),
-        "site_id": str(site_id),
-        "status": "running",
-        "started_at": datetime.now(UTC).isoformat(),
-        "finished_at": None,
-        "scanned_hosts": 0,
-        "found": [],
-        "error": None,
-    }
+    jobs = DiscoveryJobService()
+    job = await jobs.create(
+        org_id=org_id,
+        site_id=site_id,
+        source=DiscoverySource.CLOUD,
+        subnets=payload.subnets,
+        requested_by=user.id,
+    )
+    job_id = uuid.UUID(job["job_id"])
 
     await AuditService(db).record(
         AuditAction.DISCOVERY_STARTED,
@@ -256,7 +252,17 @@ async def start_discovery(
 async def _run_discovery(
     job_id: str, subnets: list[str] | None, use_ws: bool, port_scan: bool
 ) -> None:
-    job = _discovery_jobs[job_id]
+    """Cloud-side scan.
+
+    Only reaches devices routable from the API itself. Customer sites sit
+    behind NAT, so production discovery runs on the edge node instead (see
+    ``POST /sites/{site_id}/edge-discovery``); this path remains for lab and
+    single-network deployments.
+    """
+    jobs = DiscoveryJobService()
+    await jobs.mark_running(job_id)
+    scanned_hosts = 0
+    scan_error: str | None = None
     found: list[dict[str, Any]] = []
     try:
         if use_ws:
@@ -296,22 +302,26 @@ async def _run_discovery(
                                 "evidence": d.raw,
                             }
                         )
-                        job["scanned_hosts"] += 1
+                        scanned_hosts += 1
                 except ValueError as exc:
-                    job["error"] = str(exc)
-        job["found"] = sorted(found, key=lambda x: -x["confidence"])
-        job["status"] = "completed"
+                    scan_error = str(exc)
+        await jobs.complete(
+            job_id, found=found, scanned_hosts=scanned_hosts, error=scan_error
+        )
     except Exception as exc:
-        job["status"] = "failed"
-        job["error"] = str(exc)[:300]
+        await jobs.fail(job_id, str(exc))
         log.exception("discovery_failed", job_id=job_id)
-    finally:
-        job["finished_at"] = datetime.now(UTC).isoformat()
 
 
 @router.get("/discovery/{job_id}", summary="Poll a discovery job")
 async def get_discovery(job_id: uuid.UUID, org_id: OrgId) -> dict[str, Any]:
-    job = _discovery_jobs.get(str(job_id))
+    """Poll job progress.
+
+    Strictly tenant-scoped: a job belonging to another organisation is
+    reported exactly like one that does not exist, so holding a job UUID
+    reveals nothing about another tenant's network.
+    """
+    job = await DiscoveryJobService().get(job_id, org_id)
     if not job:
         raise NotFound(f"Discovery job {job_id} not found or expired.")
     return job

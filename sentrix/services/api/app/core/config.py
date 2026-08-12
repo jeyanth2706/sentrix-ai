@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------- redis
     REDIS_URL: str = "redis://localhost:6379/0"
     CACHE_TTL_SECONDS: int = 300
+    # Shared state (discovery jobs, edge command queues, rate-limit windows)
+    # uses Redis when this is on, and an in-process store otherwise so local
+    # dev and the test suite stay dependency-free. Deployments must enable it:
+    # with more than one API replica, in-process state is a correctness bug.
+    REDIS_ENABLED: bool = False
+    DISCOVERY_JOB_TTL_SECONDS: int = 3600
 
     # -------------------------------------------------------------- kafka
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
