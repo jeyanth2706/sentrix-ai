@@ -368,7 +368,7 @@ class NotificationService:
         name = getattr(org, "timezone", None) or settings.DEFAULT_TIMEZONE
         try:
             return ZoneInfo(name)
-        except Exception:  # noqa: BLE001 - a bad tz must not block an alert
+        except Exception:
             return ZoneInfo(settings.DEFAULT_TIMEZONE)
 
     def _in_quiet_hours(self, window: dict[str, Any] | None, tz: ZoneInfo) -> bool:

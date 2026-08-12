@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from datetime import UTC, datetime
+from typing import Any
 
 from app.core.config import settings
 from app.core.database import SessionLocal
@@ -37,20 +38,26 @@ IDLE_SLEEP_SECONDS = 30
 BUSY_SLEEP_SECONDS = 1
 
 
-async def drain_once(limit: int = BATCH_SIZE) -> dict[str, int]:
+async def drain_once(
+    limit: int = BATCH_SIZE, *, session_factory: Any = None
+) -> dict[str, int]:
     """Dispatch one batch of pending notifications.
 
     Each batch commits on its own. A provider that fails hard halfway through
     must not roll back the deliveries that already succeeded — re-sending an
     alert someone already received is exactly the duplicate the dedupe key
     exists to prevent.
+
+    ``session_factory`` is injectable so tests can drive the worker against a
+    throwaway database instead of the process-wide engine.
     """
-    async with SessionLocal() as db:
+    factory = session_factory or SessionLocal
+    async with factory() as db:
         try:
             stats = await DeliveryDispatcher(db).dispatch_pending(limit=limit)
             await db.commit()
             return stats
-        except Exception as exc:  # noqa: BLE001 - a worker must never die on one batch
+        except Exception as exc:
             await db.rollback()
             log.exception("notification_batch_failed", error=str(exc)[:200])
             return {"attempted": 0, "sent": 0, "failed": 0, "not_configured": 0}

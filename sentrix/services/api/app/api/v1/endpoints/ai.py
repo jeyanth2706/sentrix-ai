@@ -32,7 +32,6 @@ from app.core.metrics import (
 from app.core.permissions import GATED_SKILLS, Permission
 from app.models.ai import ChannelSkill, Event, Incident, IncidentComment, Skill
 from app.models.device import Channel
-from app.models.enums import IncidentState
 from app.schemas.ai import (
     ChannelSkillIn,
     ChannelSkillOut,

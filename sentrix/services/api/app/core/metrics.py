@@ -19,18 +19,18 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
-    "EVENTS_INGESTED",
     "EVENTS_DUPLICATE",
-    "INCIDENTS_CREATED",
-    "INCIDENTS_CORRELATED",
-    "TRACKS_INDEXED",
-    "NOTIFICATIONS_CREATED",
-    "NOTIFICATIONS_SENT",
-    "NOTIFICATIONS_FAILED",
-    "NOTIFICATIONS_SUPPRESSED",
+    "EVENTS_INGESTED",
     "EVENT_PROCESSING_LATENCY",
-    "NOTIFICATION_DELIVERY_LATENCY",
+    "INCIDENTS_CORRELATED",
+    "INCIDENTS_CREATED",
     "METRICS_AVAILABLE",
+    "NOTIFICATIONS_CREATED",
+    "NOTIFICATIONS_FAILED",
+    "NOTIFICATIONS_SENT",
+    "NOTIFICATIONS_SUPPRESSED",
+    "NOTIFICATION_DELIVERY_LATENCY",
+    "TRACKS_INDEXED",
 ]
 
 
@@ -65,14 +65,14 @@ try:  # pragma: no cover - exercised implicitly by both branches in CI
         try:
             return Counter(name, doc, labels or [])
         except ValueError:
-            existing = REGISTRY._names_to_collectors.get(name)  # noqa: SLF001
+            existing = REGISTRY._names_to_collectors.get(name)
             return existing if existing is not None else _NoopMetric()
 
     def _histogram(name: str, doc: str, labels: list[str], buckets: tuple[float, ...]) -> Any:
         try:
             return Histogram(name, doc, labels, buckets=buckets)
         except ValueError:
-            existing = REGISTRY._names_to_collectors.get(name)  # noqa: SLF001
+            existing = REGISTRY._names_to_collectors.get(name)
             return existing if existing is not None else _NoopMetric()
 
 except ImportError:  # pragma: no cover

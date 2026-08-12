@@ -27,7 +27,7 @@ import random
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import and_, or_, select
 
@@ -353,7 +353,7 @@ class WebhookProvider(DeliveryProvider):
                 hook.consecutive_failures += 1
                 hook.last_failure_at = datetime.now(UTC)
             return ok
-        except Exception as exc:  # noqa: BLE001 - a bad endpoint must not break ingest
+        except Exception as exc:
             elapsed = int((datetime.now(UTC) - started).total_seconds() * 1000)
             self.db.add(
                 WebhookDelivery(
@@ -437,7 +437,7 @@ class DeliveryDispatcher:
                 error="Provider timed out.",
                 retryable=True,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             result = DeliveryResult(
                 status=STATUS_FAILED,
                 provider=provider.name,
