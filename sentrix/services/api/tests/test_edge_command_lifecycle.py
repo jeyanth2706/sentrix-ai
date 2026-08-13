@@ -209,6 +209,33 @@ async def test_a_replayed_result_is_accepted_without_changing_the_outcome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal",
+    [EdgeCommandStatus.SUCCEEDED, EdgeCommandStatus.FAILED, EdgeCommandStatus.EXPIRED],
+)
+async def test_a_finished_command_is_never_dispatched_again(db, tenant, terminal) -> None:
+    """Terminal is terminal.
+
+    A command that already succeeded, failed or expired must not be handed
+    back to the node by a later heartbeat. Re-running a finished
+    VERIFY_CREDENTIALS would replay a password against a camera that may lock
+    the account; re-running a finished DISCOVER would restart a scan the
+    installer has already seen the results of.
+    """
+    node = await make_node(db, tenant["org_id"], tenant["site_id"])
+    svc = EdgeCommandService(db)
+    cmd = await svc.enqueue(node=node, kind=EdgeCommandKind.VERIFY_CREDENTIALS)
+    cmd.status = str(terminal)
+    cmd.completed_at = datetime.now(UTC)
+    await db.flush()
+
+    assert await svc.claim_for_node(node) == []
+    await db.refresh(cmd)
+    assert cmd.status == str(terminal), "a finished command must not be re-armed"
+    assert cmd.attempts == 0
+
+
+@pytest.mark.asyncio
 async def test_a_result_for_another_nodes_command_is_rejected(client, db, tenant) -> None:
     """BOLA: knowing a command UUID must not be enough to answer for it."""
     victim_node = await make_node(db, tenant["org_id"], tenant["site_id"], name="Branch One")

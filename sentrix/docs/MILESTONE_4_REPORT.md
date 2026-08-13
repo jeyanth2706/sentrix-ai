@@ -142,7 +142,7 @@ neutral grey tone and neither is ever allowed to read as "Not available".
 | `web/lib/installer.ts` | `capabilityLabel(state, source)` |
 | `web/components/installer/CapabilityGrid.tsx` | Uses `capabilityLabel` |
 
-**Created (3 test files, 49 tests)**
+**Created (3 test files, 52 tests)**
 
 * `tests/test_probe_outcomes.py` — 14
 * `tests/test_health_transitions.py` — 19
@@ -205,7 +205,7 @@ retried into a camera-side account lockout.
 
 ## G. Tests added
 
-**49 new tests, all failing-first verified against the pre-fix code.**
+**52 new tests, all failing-first verified against the pre-fix code.**
 
 I temporarily reverted each fix and confirmed the tests actually catch the
 defect rather than merely passing:
@@ -230,7 +230,7 @@ DEGRADED can still fall offline; site sweep tallies; soft-deleted devices
 excluded; sweep idempotent across worker restarts; the four telemetry ingest
 guards.
 
-`test_edge_command_lifecycle.py` (16) — queue → heartbeat → claim → result;
+`test_edge_command_lifecycle.py` (19) — queue → heartbeat → claim → result;
 no double dispatch; re-arm after dispatch timeout; abandonment instead of
 infinite retry; expiry before dispatch; replayed result is idempotent and a
 late failure retry cannot undo a recorded success; cross-site result
@@ -242,7 +242,7 @@ rejected; unknown command 404; plus the seven credential-security tests.
 
 | Gate | Command | Result |
 |---|---|---|
-| Python tests | `pytest -q` | **269 passed, 2 skipped, 0 failed** (was 220/2) |
+| Python tests | `pytest -q` | **272 passed, 2 skipped, 0 failed** (was 220/2) |
 | Lint | `ruff check app tests` | **All checks passed** |
 | TypeScript | `npx tsc --noEmit` | **0 errors** |
 | Next.js build | `npx next build` | **Success, 16 routes** |
@@ -254,7 +254,7 @@ rejected; unknown command 404; plus the seven credential-security tests.
 | OpenAPI | `app.openapi()` | **108 paths** |
 | Android build | — | **BLOCKED — no JDK, SDK or Gradle in this environment** |
 
-Test count by new file confirmed individually: 14 + 19 + 16 = 49.
+Test count by new file confirmed individually: 14 + 19 + 19 = 52.
 
 ---
 
@@ -294,7 +294,7 @@ Test count by new file confirmed individually: 14 + 19 + 16 = 49.
 
 What that means concretely. The control plane, tenant isolation, credential
 handling, command durability and health semantics are now in a state I would
-be willing to run for a paying customer: 269 tests, no known IDOR, no
+be willing to run for a paying customer: 272 tests, no known IDOR, no
 credential leakage path, no state corruption path, and clean lint/type/build
 /migration gates.
 
