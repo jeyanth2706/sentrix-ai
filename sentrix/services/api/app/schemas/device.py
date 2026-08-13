@@ -498,6 +498,11 @@ class EdgeCommandOut(SentrixModel):
     dispatched_at: datetime | None = None
     completed_at: datetime | None = None
     error: str | None = None
+    # What the node was asked to do (which IP, which ports). An operator
+    # diagnosing "the scan did nothing" needs this. It is always passed
+    # through DeviceProvisioningService.redact() first, so no credential
+    # material — plaintext or ciphertext — reaches this field.
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class EdgeDiscoveryRequest(SentrixModel):

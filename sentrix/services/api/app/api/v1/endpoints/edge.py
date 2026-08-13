@@ -41,6 +41,7 @@ from app.schemas.device import (
     TelemetryBatch,
 )
 from app.services.audit import AuditService
+from app.services.device_health import TERMINAL_STATES as HEALTH_TERMINAL_STATES
 from app.services.device_provisioning import DeviceProvisioningService
 from app.services.edge_commands import EdgeCommandService
 from app.services.edge_discovery import EdgeDiscoveryService
@@ -473,7 +474,13 @@ async def edge_config(db: DbSession, node: EdgeNodeDep) -> dict[str, Any]:
 )
 async def push_telemetry(batch: TelemetryBatch, db: DbSession, node: EdgeNodeDep) -> dict[str, int]:
     device = await db.get(Device, batch.device_id)
-    if not device or device.org_id != node.org_id:
+    # Site-scoped, not merely org-scoped: a node compromised at one branch
+    # must not be able to write health history for cameras at another branch
+    # of the same customer, which would let it forge "offline" for a site it
+    # cannot even see.
+    if not device or device.org_id != node.org_id or device.site_id != node.site_id:
+        raise NotFound("Device not found for this node.")
+    if device.deleted_at is not None:
         raise NotFound("Device not found for this node.")
 
     for point in batch.points:
@@ -499,13 +506,22 @@ async def push_telemetry(batch: TelemetryBatch, db: DbSession, node: EdgeNodeDep
 
     # Device state follows observed reachability, so the dashboard reflects
     # reality rather than the last thing a human clicked.
-    latest = batch.points[-1] if batch.points else None
-    if latest is not None and latest.reachable is not None:
-        device.last_seen_at = latest.ts if latest.reachable else device.last_seen_at
-        new_state = DeviceState.ACTIVE if latest.reachable else DeviceState.OFFLINE
-        if device.state != new_state:
-            device.state = new_state
-            device.state_changed_at = datetime.now(UTC)
+    # Only points that actually carry a reachability verdict may move state;
+    # a batch of pure image-quality samples says nothing about liveness.
+    latest = next(
+        (p for p in reversed(batch.points) if p.reachable is not None),
+        None,
+    )
+    if latest is not None:
+        # A decommissioned camera, or one still mid-onboarding, must not be
+        # dragged into ACTIVE by a stray telemetry batch from an agent that
+        # has not caught up with the removal.
+        if device.state not in HEALTH_TERMINAL_STATES:
+            device.last_seen_at = latest.ts if latest.reachable else device.last_seen_at
+            new_state = DeviceState.ACTIVE if latest.reachable else DeviceState.OFFLINE
+            if device.state != new_state:
+                device.state = new_state
+                device.state_changed_at = datetime.now(UTC)
 
     await db.flush()
     return {"accepted": len(batch.points)}

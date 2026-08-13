@@ -78,6 +78,24 @@ export const CAPABILITY_STATE_LABEL: Record<string, string> = {
 };
 
 /**
+ * The label for one feature cell.
+ *
+ * `unknown` covers two genuinely different situations and an installer
+ * standing on a ladder needs to tell them apart:
+ *
+ *  - nothing was ever asked (`source: 'not_probed'` / `'declared'`)  → "Not tested"
+ *  - the check ran and produced no usable answer (`'inconclusive'`)  → "No answer"
+ *
+ * The second is a reason to retry or check the network; the first is not.
+ * Neither is ever allowed to read as "Not available", which is reserved for a
+ * device that actually refused the request.
+ */
+export function capabilityLabel(state: string, source?: string | null): string {
+  if (state === 'unknown' && source === 'inconclusive') return 'No answer';
+  return CAPABILITY_STATE_LABEL[state] ?? state;
+}
+
+/**
  * Tri-state styling. `unknown` is deliberately neutral grey, never the red
  * used for `unsupported`: an untested feature and a missing one are different
  * facts, and only one of them is worth arguing with a customer about.

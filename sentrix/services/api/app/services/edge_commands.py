@@ -213,12 +213,21 @@ class EdgeCommandService:
         Field name ``command`` matches what the agent's dispatcher already
         keys on, so queued commands flow through the existing handler path
         instead of needing a parallel one.
+
+        Credential material is stripped here, not merely left encrypted. The
+        heartbeat is a high-frequency, widely-logged response; shipping the
+        ciphertext in it puts a tenant-encrypted password into proxy logs,
+        APM traces and crash dumps for no benefit. The node learns from
+        ``credentials_via: "fetch"`` that it must call the credentials
+        endpoint, which is single-use, node-scoped and expiring.
         """
+        from app.services.device_provisioning import DeviceProvisioningService
+
         return {
             "command": cmd.kind,
             "command_id": str(cmd.id),
             "job_id": str(cmd.job_id) if cmd.job_id else None,
             "issued_at": cmd.created_at.isoformat() if cmd.created_at else None,
             "expires_at": cmd.expires_at.isoformat(),
-            "params": cmd.payload or {},
+            "params": DeviceProvisioningService.redact(cmd.payload),
         }

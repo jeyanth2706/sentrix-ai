@@ -144,12 +144,34 @@ FEATURES: dict[str, dict[str, Any]] = {
 }
 
 
+#: Probe outcomes that count as the device genuinely refusing a capability.
+#: Everything else leaves the question open. Reports written before outcomes
+#: were recorded carry no ``outcome`` key; those fall back to the old
+#: ``supported`` boolean so historic matrices keep their meaning.
+REFUSAL_OUTCOMES = frozenset({"refused"})
+
+_INCONCLUSIVE_LABEL = {
+    "adapter_gap": "SentriX cannot test this on this device model yet.",
+    "inconclusive": "The device did not respond to this check.",
+}
+
+
+def _inconclusive_note(caps: list[str], notes_by_cap: dict[str, str]) -> str:
+    """Explain *why* a feature is unknown, in installer language."""
+    reasons = {notes_by_cap.get(c, "inconclusive") for c in caps}
+    if reasons == {"adapter_gap"}:
+        return _INCONCLUSIVE_LABEL["adapter_gap"]
+    return _INCONCLUSIVE_LABEL["inconclusive"]
+
+
 def _verdict(
     feature: str,
     spec: dict[str, Any],
     effective: set[str],
     declared: set[str],
     probed: dict[str, bool],
+    refusals: dict[str, bool],
+    notes_by_cap: dict[str, str],
 ) -> tuple[str, str, str | None]:
     """Return (state, source, note) for one feature."""
     caps = spec.get("any_of") or []
@@ -160,7 +182,7 @@ def _verdict(
         stream_ok = "get_stream_uri" in effective
         if stream_ok:
             return SUPPORTED, "platform", "Provided by SentriX AI on the edge node."
-        if "get_stream_uri" in probed and probed["get_stream_uri"] is False:
+        if refusals.get("get_stream_uri"):
             return (
                 UNSUPPORTED,
                 "platform",
@@ -175,10 +197,22 @@ def _verdict(
     if any(c in effective for c in caps):
         return SUPPORTED, "probe", None
 
-    # Negative evidence: every relevant capability was probed and refused.
+    # Negative evidence: every relevant capability was *asked* and refused.
+    # A probe that timed out, or that only proved our adapter has no
+    # implementation, is not a refusal — the device never said no, so the
+    # feature stays unknown rather than being written off.
     tested = [c for c in caps if c in probed]
-    if tested and all(probed[c] is False for c in tested) and len(tested) == len(caps):
+    refused = [c for c in caps if refusals.get(c)]
+    if len(refused) == len(caps) and caps:
         return UNSUPPORTED, "probe", spec.get("note_when_absent")
+
+    inconclusive = [c for c in tested if c not in refused]
+    if inconclusive and len(tested) == len(caps):
+        return (
+            UNKNOWN,
+            "inconclusive",
+            _inconclusive_note(inconclusive, notes_by_cap),
+        )
 
     # Declared but unproven. The adapter believes the device can do this; no
     # probe confirmed it. That is precisely `unknown`, not `supported`.
@@ -207,17 +241,30 @@ def build_matrix(
     declared = set(report.get("declared") or [])
     effective = set(report.get("effective") or [])
     probed: dict[str, bool] = {}
+    # Only outcomes in REFUSAL_OUTCOMES may drive a feature to `unsupported`.
+    refusals: dict[str, bool] = {}
+    notes_by_cap: dict[str, str] = {}
     for p in report.get("probes") or []:
         cap = p.get("capability")
-        if cap:
-            probed[cap] = bool(p.get("supported"))
+        if not cap:
+            continue
+        supported = bool(p.get("supported"))
+        probed[cap] = supported
+        outcome = p.get("outcome")
+        if outcome is None:
+            # Legacy report: preserve the original semantics exactly.
+            outcome = "ok" if supported else "refused"
+        notes_by_cap[cap] = str(outcome)
+        refusals[cap] = (not supported) and outcome in REFUSAL_OUTCOMES
 
     channels = channels or []
     features: dict[str, Any] = {}
     counts = {SUPPORTED: 0, UNSUPPORTED: 0, UNKNOWN: 0}
 
     for name, spec in FEATURES.items():
-        state, source, note = _verdict(name, spec, effective, declared, probed)
+        state, source, note = _verdict(
+            name, spec, effective, declared, probed, refusals, notes_by_cap
+        )
 
         # Channel metadata is corroborating evidence, never a downgrade. An
         # ONVIF profile advertising a PTZ node is real evidence; its absence

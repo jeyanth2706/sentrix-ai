@@ -12,7 +12,7 @@
 import { useState } from 'react';
 import type { CapabilityMatrix } from '@/lib/api';
 import {
-  CAPABILITY_STATE_LABEL,
+  capabilityLabel,
   capabilityBadge,
   capabilitySummary,
 } from '@/lib/installer';
@@ -108,7 +108,7 @@ export function CapabilityGrid({
                   <span
                     className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${capabilityBadge(f.state)}`}
                   >
-                    {CAPABILITY_STATE_LABEL[f.state] ?? f.state}
+                    {capabilityLabel(f.state, f.source)}
                   </span>
                 </div>
               ))}
