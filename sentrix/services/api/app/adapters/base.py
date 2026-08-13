@@ -67,6 +67,11 @@ class Quirk(StrEnum):
     UTF8_UNSUPPORTED = "utf8_unsupported"
     PROFILE_G_PARTIAL = "profile_g_partial"
     H265_ONLY_MAIN = "h265_only_main"
+    # The device returned ONVIF media profiles but bound none of them to a
+    # video source, so the recorder's inputs cannot be told apart. Channel
+    # enumeration falls back to a single channel and is reported as possibly
+    # incomplete rather than silently under-counted.
+    ONVIF_NO_VIDEO_SOURCE_TOKEN = "onvif_no_video_source_token"
 
 
 @dataclass(slots=True)
@@ -134,14 +139,77 @@ class StorageStatus:
         return (self.used_gb / self.total_gb * 100) if self.total_gb else 0.0
 
 
+# Why a probe failed. ``supported: False`` alone cannot distinguish "the
+# device said no" from "we never got an answer", and the difference decides
+# whether the product may show a feature as unsupported or must show unknown.
+OUTCOME_OK = "ok"
+#: The device was asked and refused. Real negative evidence.
+OUTCOME_REFUSED = "refused"
+#: This adapter has no implementation for the capability. Says nothing at all
+#: about the hardware — a Hikvision NVR may well support playback even though
+#: our adapter cannot ask for it yet.
+OUTCOME_ADAPTER_GAP = "adapter_gap"
+#: Timed out or the transport failed. The device never answered, so the
+#: question remains open.
+OUTCOME_INCONCLUSIVE = "inconclusive"
+
+
 @dataclass(slots=True)
 class ProbeResult:
-    """Outcome of testing one capability against real hardware."""
+    """Outcome of testing one capability against real hardware.
+
+    ``supported`` is kept for compatibility with stored reports, but
+    ``outcome`` is what downstream logic must branch on: only
+    ``OUTCOME_REFUSED`` is evidence that a device lacks a feature.
+    """
 
     capability: str
     supported: bool
     latency_ms: float | None = None
     note: str | None = None
+    outcome: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.outcome:
+            self.outcome = OUTCOME_OK if self.supported else OUTCOME_REFUSED
+
+
+#: Transport-level failures. The device never gave an answer, so nothing was
+#: learnt about the capability itself.
+_INCONCLUSIVE_EXC = (
+    "timeout",
+    "connect",
+    "connection",
+    "network",
+    "unreachable",
+    "reset",
+    "eof",
+    "ssl",
+    "certificate",
+    "dns",
+    "protocol",
+    "closed",
+)
+
+
+def _classify_failure(exc: BaseException) -> str:
+    """Decide whether an exception is a refusal or merely a lost answer.
+
+    A camera that returns "unsupported operation" has told us something. A
+    socket that timed out has not. Guessing "unsupported" from a dropped
+    connection is how a working feature gets sold as missing, so anything
+    that smells like transport trouble stays inconclusive.
+    """
+    name = type(exc).__name__.lower()
+    text = f"{name} {exc}".lower()
+    if isinstance(exc, TimeoutError | ConnectionError | OSError):
+        return OUTCOME_INCONCLUSIVE
+    if any(token in text for token in _INCONCLUSIVE_EXC):
+        return OUTCOME_INCONCLUSIVE
+    # HTTP 5xx is the server failing, not the feature being absent.
+    if any(code in text for code in ("500", "502", "503", "504")):
+        return OUTCOME_INCONCLUSIVE
+    return OUTCOME_REFUSED
 
 
 @dataclass(slots=True)
@@ -166,6 +234,7 @@ class CapabilityReport:
                     "supported": p.supported,
                     "latency_ms": p.latency_ms,
                     "note": p.note,
+                    "outcome": p.outcome,
                 }
                 for p in self.probes
             ],
@@ -280,14 +349,35 @@ class DeviceAdapter(abc.ABC):
                 ms = (asyncio.get_event_loop().time() - start) * 1000
                 report.effective.append(cap)
                 report.probes.append(ProbeResult(cap, True, round(ms, 1)))
-            except NotImplementedError:
-                report.probes.append(ProbeResult(cap, False, note="not implemented by adapter"))
+            except NotImplementedError as exc:
+                # Two very different things arrive here. The adapter may have
+                # no implementation at all (base class raise), or it may have
+                # asked the device and learnt the feature is absent — the
+                # ONVIF adapter raises this when a camera reports no PTZ
+                # configuration. Only the latter is evidence about hardware.
+                detail = str(exc).strip()
+                device_answered = bool(detail) and detail != str(cap)
+                report.probes.append(
+                    ProbeResult(
+                        cap,
+                        False,
+                        note=detail if device_answered else "not implemented by adapter",
+                        outcome=OUTCOME_REFUSED if device_answered else OUTCOME_ADAPTER_GAP,
+                    )
+                )
+                if not device_answered:
+                    report.notes.append(f"{cap}: not implemented by this adapter (not tested)")
             except TimeoutError:
-                report.probes.append(ProbeResult(cap, False, note="timed out"))
+                # No answer is not a "no".
+                report.probes.append(
+                    ProbeResult(cap, False, note="timed out", outcome=OUTCOME_INCONCLUSIVE)
+                )
                 report.notes.append(f"{cap}: timed out after {self.timeout}s")
             except Exception as exc:
                 msg = str(exc)[:200]
-                report.probes.append(ProbeResult(cap, False, note=msg))
+                report.probes.append(
+                    ProbeResult(cap, False, note=msg, outcome=_classify_failure(exc))
+                )
                 report.notes.append(f"{cap}: {msg}")
 
         await _try(Capability.GET_DEVICE_INFO, lambda: self.get_device_info())

@@ -29,7 +29,7 @@ from app.core.database import (
     UTCDateTime,
     UUIDMixin,
 )
-from app.models.enums import DeviceKind, DeviceState, ERStatus
+from app.models.enums import DeviceKind, DeviceState, EdgeCommandStatus, ERStatus
 
 
 class DeviceModel(Base, UUIDMixin, TimestampMixin):
@@ -151,6 +151,21 @@ class Device(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
     caps_effective: Mapped[list[str]] = mapped_column(JSONBType, default=list)
     caps_probed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     caps_notes: Mapped[list[str]] = mapped_column(JSONBType, default=list)
+    # Tri-state matrix: feature -> supported | unsupported | unknown, with the
+    # evidence behind each verdict. Distinct from caps_effective, which is a
+    # flat list and cannot express "we never managed to test this".
+    caps_matrix: Mapped[dict[str, Any]] = mapped_column(JSONBType, default=dict)
+
+    # --- brand and OEM identity -------------------------------------------
+    # Three separate fields on purpose. A customer who bought a "Prama" camera
+    # must keep seeing Prama on their invoice and dashboard even though the
+    # unit is a Hikvision OEM and is driven by the Hikvision adapter. Merging
+    # these into one column is how platforms end up telling a customer they
+    # bought something they did not.
+    brand_purchased: Mapped[str | None] = mapped_column(String(64))
+    brand_detected: Mapped[str | None] = mapped_column(String(64))
+    identification_confidence: Mapped[float | None] = mapped_column(Float)
+    identification_evidence: Mapped[dict[str, Any]] = mapped_column(JSONBType, default=dict)
 
     # credentials — AES-256-GCM envelope, per-tenant derived key
     cred_ciphertext: Mapped[str | None] = mapped_column(Text)
@@ -321,4 +336,62 @@ class MaintenancePrediction(Base, UUIDMixin, TimestampMixin):
     __table_args__ = (
         Index("ix_predictions_org_state", "org_id", "state"),
         Index("ix_predictions_device", "device_id"),
+    )
+
+
+class EdgeCommand(Base, UUIDMixin, TimestampMixin):
+    """A unit of work queued for an edge node.
+
+    The heartbeat has always been the command channel, but the commands it
+    returned were recomputed from live telemetry on every call and never
+    stored. That is fine for advisory backpressure hints ("throttle upload")
+    and useless for work that must actually happen: a discovery scan issued
+    while the node is mid-restart simply evaporated, and nothing recorded
+    whether the node ever ran it.
+
+    These rows are the durable half of that channel. They are deliberately
+    **not** in the shared KV store: deployed Redis runs ``allkeys-lru`` and
+    may drop any key, whereas an installer standing in a shop waiting for a
+    scan needs the request to survive. Ephemeral scan *progress* still lives
+    in the KV store; the command and its result live here.
+    """
+
+    __tablename__ = "edge_commands"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    site_id: Mapped[uuid.UUID] = mapped_column(GUID(), nullable=False)
+    node_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("edge_nodes.id", ondelete="CASCADE"), nullable=False
+    )
+
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default=EdgeCommandStatus.PENDING, nullable=False
+    )
+    # Command arguments. Never holds a plaintext credential — the payload
+    # carries a reference and the agent fetches secrets over its own
+    # authenticated channel.
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONBType, default=dict)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONBType)
+    error: Mapped[str | None] = mapped_column(Text)
+
+    # Correlates a command with the discovery job the installer is polling.
+    job_id: Mapped[uuid.UUID | None] = mapped_column(GUID())
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(GUID())
+
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    dispatched_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    # A command nobody collected is worse than no command: it would execute
+    # long after the installer left the site.
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+    __table_args__ = (
+        # The heartbeat's claim query: pending work for this node, oldest first.
+        Index("ix_edge_commands_dispatch", "node_id", "status", "created_at"),
+        Index("ix_edge_commands_job", "job_id"),
+        Index("ix_edge_commands_org", "org_id"),
     )

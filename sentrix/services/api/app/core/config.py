@@ -79,6 +79,12 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------- redis
     REDIS_URL: str = "redis://localhost:6379/0"
     CACHE_TTL_SECONDS: int = 300
+    # Shared state (discovery jobs, edge command queues, rate-limit windows)
+    # uses Redis when this is on, and an in-process store otherwise so local
+    # dev and the test suite stay dependency-free. Deployments must enable it:
+    # with more than one API replica, in-process state is a correctness bug.
+    REDIS_ENABLED: bool = False
+    DISCOVERY_JOB_TTL_SECONDS: int = 3600
 
     # -------------------------------------------------------------- kafka
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
@@ -164,6 +170,48 @@ class Settings(BaseSettings):
     ALERT_BUDGET_PER_CAMERA_DAY: int = Field(
         default=40,
         description="Hard cap on alerts per camera per day. Guards against alert fatigue.",
+    )
+
+    # ------------------------------------------------- correlation / incidents
+    INCIDENT_CORRELATION_WINDOW_SECONDS: int = Field(
+        default=300,
+        ge=0,
+        le=86_400,
+        description=(
+            "How long an open incident keeps absorbing further events from the same "
+            "camera and skill. Five minutes matches how an operator perceives one "
+            "continuous occurrence; beyond that it reads as a separate visit."
+        ),
+    )
+    INCIDENT_CROSS_CAMERA_WINDOW_SECONDS: int = Field(
+        default=120,
+        ge=0,
+        le=86_400,
+        description=(
+            "Tighter window for merging the same skill firing on a different camera "
+            "at the same site — one person walking past three cameras is one incident."
+        ),
+    )
+    INCIDENT_MIN_SEVERITY: str = Field(
+        default="low",
+        description=(
+            "Lowest severity that may open an incident. Informational detections are "
+            "still stored and indexed, they simply do not raise an actionable item."
+        ),
+    )
+
+    # ------------------------------------------------------------ delivery
+    NOTIFICATION_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=10)
+    NOTIFICATION_RETRY_BASE_SECONDS: int = Field(
+        default=30,
+        ge=1,
+        description="Exponential backoff base: base * 2**(attempt-1), plus jitter.",
+    )
+    NOTIFICATION_RETRY_MAX_SECONDS: int = Field(default=3600, ge=1)
+    NOTIFICATION_DELIVERY_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120)
+    WEBHOOK_REQUIRE_HTTPS: bool = Field(
+        default=True,
+        description="Reject plaintext webhook targets. Disabled only for local dev.",
     )
 
 

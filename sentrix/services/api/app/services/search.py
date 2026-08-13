@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -216,9 +216,66 @@ AGGREGATE_WORDS = [
     "মোট",
 ]
 
+# Direction terms must be *unambiguously* directional.
+#
+# The bare prepositions "in" and "out" used to live in these lists, which made
+# "people in red" parse as an inbound query and "vehicles in the car park"
+# exclude every parked vehicle. In English "in" is overwhelmingly locative or
+# attributive ("in red", "in the lobby", "in a hurry"), not directional. A
+# direction is only asserted when the phrasing leaves no doubt.
 DIRECTION_WORDS: dict[str, list[str]] = {
-    "inbound": ["entered", "entering", "came in", "arrival", "in", "நுழைந்த", "வந்த", "आया", "प्रवेश"],
-    "outbound": ["exited", "leaving", "went out", "departure", "out", "வெளியேறிய", "गया", "निकला"],
+    "inbound": [
+        "entered",
+        "entering",
+        "enters",
+        "came in",
+        "coming in",
+        "walked in",
+        "walking in",
+        "drove in",
+        "arrived",
+        "arrival",
+        "inbound",
+        "incoming",
+        "நுழைந்த",
+        "வந்த",
+        "आया",
+        "प्रवेश",
+    ],
+    "outbound": [
+        "exited",
+        "exiting",
+        "exits",
+        "left the",
+        "leaving",
+        "went out",
+        "going out",
+        "walked out",
+        "walking out",
+        "drove out",
+        "departed",
+        "departure",
+        "outbound",
+        "outgoing",
+        "வெளியேறிய",
+        "गया",
+        "निकला",
+    ],
+}
+
+# Named zones people actually say out loud. Parsed so that "near the gate" and
+# "at entrance" narrow the search instead of being silently ignored.
+ZONE_WORDS: dict[str, list[str]] = {
+    "gate": ["gate", "gateway", "கேட்", "வாசல்", "गेट", "फाटक"],
+    "entrance": ["entrance", "entry", "front door", "main door", "நுழைவு", "प्रवेश द्वार", "दरवाज़ा"],
+    "exit": ["exit door", "back door", "rear door", "வெளியேறும்", "निकास"],
+    "lobby": ["lobby", "reception", "foyer", "வரவேற்பு", "लॉबी", "स्वागत"],
+    "parking": ["parking", "car park", "basement", "நிறுத்துமிடம்", "पार्किंग"],
+    "corridor": ["corridor", "passage", "hallway", "நடைபாதை", "गलियारा"],
+    "counter": ["counter", "cash counter", "till", "billing", "கவுண்டர்", "काउंटर"],
+    "warehouse": ["warehouse", "godown", "stockroom", "கிடங்கு", "गोदाम"],
+    "perimeter": ["perimeter", "boundary", "fence", "compound wall", "எல்லை", "चारदीवारी"],
+    "terrace": ["terrace", "rooftop", "roof", "மாடி", "छत"],
 }
 
 SCRIPT_RANGES: list[tuple[str, tuple[int, int]]] = [
@@ -326,6 +383,11 @@ class QueryPlanner:
                 plan["direction"] = direction
                 break
 
+        # zones — "near the gate", "at entrance", "in the parking"
+        for zone, terms in ZONE_WORDS.items():
+            if _match_any(low, terms):
+                plan["zones"].append(zone)
+
         # aggregate intent
         if _match_any(low, AGGREGATE_WORDS):
             plan["aggregate"] = "count"
@@ -429,6 +491,8 @@ class QueryPlanner:
 
         if behs := plan.get("behaviours"):
             bits.append(f"showing {', '.join(b.replace('_', ' ') for b in behs)}")
+        if zs := plan.get("zones"):
+            bits.append(f"near the {' or '.join(zs)}")
         if d := plan.get("direction"):
             bits.append("entering" if d == "inbound" else "exiting")
 
@@ -511,7 +575,28 @@ class SearchService:
             stmt = stmt.where(Track.channel_id.in_(effective_channels))
 
         if plan.get("direction"):
-            stmt = stmt.where(Track.direction == plan["direction"])
+            # Not an unconditional equality filter. Direction is only populated
+            # when the edge actually resolved one, and most tracks have NULL.
+            # Excluding NULLs would turn "who entered the gate?" into "no
+            # results" on every camera without line-crossing configured, which
+            # reads as a broken product rather than as missing metadata. We
+            # keep unknowns, rank them below confirmed matches, and say so in
+            # the caveats.
+            stmt = stmt.where(
+                or_(Track.direction == plan["direction"], Track.direction.is_(None))
+            )
+
+        if zones := plan.get("zones"):
+            # A zone can be recorded as either end of the track, and the edge
+            # names zones freely ("Main Gate", "gate-1"), so match on substring
+            # against both columns rather than demanding an exact label.
+            zone_clauses = []
+            for z in zones:
+                pattern = f"%{z}%"
+                zone_clauses.append(Track.entry_zone.ilike(pattern))
+                zone_clauses.append(Track.exit_zone.ilike(pattern))
+                zone_clauses.append(Track.channel_name.ilike(pattern))
+            stmt = stmt.where(or_(*zone_clauses))
 
         rows = list(
             (await self.db.execute(stmt.order_by(Track.t_start.desc()).limit(limit * 4)))
@@ -592,9 +677,25 @@ class SearchService:
                     else:
                         score -= 0.25
 
-            if plan.get("direction") and t.direction == plan["direction"]:
-                score += 0.1
-                matched.append(f"direction:{t.direction}")
+            if want_dir := plan.get("direction"):
+                if t.direction == want_dir:
+                    score += 0.15
+                    matched.append(f"direction:{t.direction}")
+                elif t.direction is None:
+                    # Unknown, not contradictory. Kept, but ranked below
+                    # tracks the edge actually confirmed.
+                    score -= 0.05
+                else:
+                    # Confirmed to be travelling the other way.
+                    continue
+
+            if want_zones := plan.get("zones"):
+                labels = " ".join(
+                    x.lower() for x in (t.entry_zone, t.exit_zone, t.channel_name) if x
+                )
+                if any(z in labels for z in want_zones):
+                    score += 0.2
+                    matched.append(f"zone:{next(z for z in want_zones if z in labels)}")
 
             if score <= 0.2:
                 continue

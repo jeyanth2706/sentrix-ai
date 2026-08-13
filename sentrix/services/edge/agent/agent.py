@@ -45,6 +45,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from agent.discovery import EdgeDiscoveryRunner, EdgeProbeRunner, UdalUnavailableError
+
 AGENT_VERSION = "1.0.0"
 STATE_DIR = Path(os.getenv("SENTRIX_STATE_DIR", "/var/lib/sentrix"))
 HEARTBEAT_S = 15
@@ -52,6 +54,9 @@ CONFIG_REFRESH_S = 300
 TELEMETRY_S = 60
 # Thirty days of local buffer means a fully disconnected site stays auditable.
 QUEUE_RETENTION_DAYS = 30
+# Commands the cloud tracks to completion, as opposed to the advisory
+# backpressure hints that are recomputed on every heartbeat.
+TRACKED_COMMANDS = frozenset({"discover", "probe_device", "verify_credentials", "test_stream"})
 
 
 def log(event: str, **kw: Any) -> None:
@@ -398,6 +403,7 @@ class EdgeAgent:
         self.config: dict[str, Any] = {}
         self.node_token: str | None = None
         self.node_id: str | None = None
+        self._running_commands: dict[str, asyncio.Task] = {}
         self.site_id: str | None = None
         self.online = False
         self.consecutive_failures = 0
@@ -672,15 +678,147 @@ class EdgeAgent:
     async def _handle_command(self, cmd: dict[str, Any]) -> None:
         name = cmd.get("command")
         log("command_received", command=name, reason=cmd.get("reason"))
+
+        # Advisory backpressure hints. Stateless, recomputed by the cloud on
+        # every heartbeat, so there is nothing to acknowledge.
         if name == "throttle_upload":
             self.bandwidth.fraction = min(self.bandwidth.fraction, cmd.get("max_kbps", 256) / 2048)
-        elif name == "reduce_analysis_fps":
+            return
+        if name == "reduce_analysis_fps":
             target = cmd.get("target_fps", 3)
             for ch in self.config.get("channels", []):
                 ch["analysis_fps"] = min(ch.get("analysis_fps", 4), target)
-        elif name == "thermal_throttle":
+            return
+        if name == "thermal_throttle":
             for ch in self.config.get("channels", []):
                 ch["analysis_fps"] = max(1, ch.get("analysis_fps", 4) // 2)
+            return
+
+        # Tracked commands. These come from the durable queue and an installer
+        # is usually watching a progress bar, so each one is run in the
+        # background (never blocking the heartbeat) and always answered —
+        # success or failure.
+        if name in TRACKED_COMMANDS:
+            command_id = cmd.get("command_id")
+            if not command_id:
+                log("tracked_command_missing_id", command=name)
+                return
+            if command_id in self._running_commands:
+                return  # already in flight; the cloud re-offers until acked
+            task = asyncio.create_task(self._run_tracked_command(cmd))
+            self._running_commands[command_id] = task
+            task.add_done_callback(lambda _t, cid=command_id: self._running_commands.pop(cid, None))
+            return
+
+        log("command_unknown", command=name)
+
+    async def _run_tracked_command(self, cmd: dict[str, Any]) -> None:
+        """Execute a queued command and report the outcome exactly once."""
+        name = cmd.get("command")
+        command_id = cmd.get("command_id")
+        params = cmd.get("params") or {}
+        started = time.monotonic()
+        ok, result, error = False, None, None
+
+        try:
+            if name == "discover":
+                result = await EdgeDiscoveryRunner(log).run(params)
+            elif name in ("probe_device", "verify_credentials", "test_stream"):
+                params = await self._resolve_credentials(command_id, params)
+                result = await EdgeProbeRunner(log).run({**params, "kind": name})
+            else:
+                raise ValueError(f"Unsupported command '{name}'.")
+            ok = True
+        except UdalUnavailableError as exc:
+            # Explicitly distinguished from "scanned and found nothing": an
+            # empty result would tell the installer the site has no cameras.
+            error = (
+                f"This edge node cannot run device discovery ({exc}). "
+                "Its software bundle is missing the device adapter library; "
+                "update the edge agent image."
+            )
+            log("command_udal_unavailable", command=name, reason=str(exc)[:160])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)[:500]
+            log("command_failed", command=name, error=error[:160])
+
+        log(
+            "command_complete",
+            command=name,
+            command_id=command_id,
+            ok=ok,
+            elapsed_s=round(time.monotonic() - started, 1),
+        )
+        await self._report_command_result(command_id, cmd.get("job_id"), ok, result, error)
+
+    async def _resolve_credentials(
+        self, command_id: str | None, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Fetch the device password for a credentialled command.
+
+        The heartbeat deliberately does not carry passwords, so they never
+        appear in a proxy log or a captured heartbeat body. When the cloud
+        marks a command ``credentials_via: fetch``, the secret is collected
+        here over a separate authenticated call and kept only in memory for
+        the life of the probe.
+        """
+        if params.get("credentials_via") != "fetch" or not command_id:
+            return params
+        try:
+            async with self._client() as client:
+                resp = await client.get(f"/api/v1/edge/commands/{command_id}/credentials")
+            if resp.status_code != 200:
+                raise RuntimeError(f"credential fetch returned {resp.status_code}")
+            creds = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            log("command_credentials_unavailable", command_id=command_id, error=str(exc)[:160])
+            raise RuntimeError(
+                "The credentials for this request could not be retrieved from the "
+                "cloud. Try the connection test again."
+            ) from exc
+        merged = dict(params)
+        merged["username"] = creds.get("username") or params.get("username") or ""
+        merged["password"] = creds.get("password") or ""
+        return merged
+
+    async def _report_command_result(
+        self,
+        command_id: str | None,
+        job_id: str | None,
+        ok: bool,
+        result: dict[str, Any] | None,
+        error: str | None,
+    ) -> None:
+        """POST the outcome, retrying briefly across a flaky site link.
+
+        Not queued to SQLite like events are: a discovery result nobody is
+        waiting for any more is worthless, and the cloud already expires the
+        command on its own clock.
+        """
+        if not command_id:
+            return
+        payload = {
+            "command_id": command_id,
+            "job_id": job_id,
+            "ok": ok,
+            "result": result,
+            "error": error,
+        }
+        delay = 2.0
+        for attempt in range(4):
+            try:
+                async with self._client() as client:
+                    resp = await client.post("/api/v1/edge/commands/result", json=payload)
+                if resp.status_code in (200, 202, 204, 409):
+                    return  # 409: the cloud already resolved it (expired/retried)
+                log("command_result_rejected", status=resp.status_code, command_id=command_id)
+            except Exception as exc:  # noqa: BLE001
+                log("command_result_failed", error=str(exc)[:160], attempt=attempt + 1)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+        log("command_result_abandoned", command_id=command_id)
 
     # -------------------------------------------------------------- events
     def emit_event(

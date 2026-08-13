@@ -66,6 +66,49 @@ interface SentrixApi {
     @POST("api/v1/events/{id}/feedback")
     suspend fun feedback(@Path("id") id: String, @Body body: FeedbackRequest): SimpleResponse
 
+    // ---- incidents --------------------------------------------------------
+    @GET("api/v1/incidents")
+    suspend fun incidents(
+        @Query("state") state: String? = null,
+        @Query("severity") severity: String? = null,
+        @Query("site_id") siteId: String? = null,
+        @Query("channel_id") channelId: String? = null,
+        @Query("since") since: String? = null,
+        @Query("until") until: String? = null,
+        @Query("limit") limit: Int? = null,
+    ): PageOf<Incident>
+
+    @GET("api/v1/incidents/{id}")
+    suspend fun incident(@Path("id") id: String): Incident
+
+    /** Bare array, not a page envelope — the server returns the whole chain. */
+    @GET("api/v1/incidents/{id}/timeline")
+    suspend fun incidentTimeline(@Path("id") id: String): List<TimelineEntry>
+
+    @GET("api/v1/incidents/{id}/events")
+    suspend fun incidentEvents(@Path("id") id: String): List<Event>
+
+    @PATCH("api/v1/incidents/{id}")
+    suspend fun updateIncident(@Path("id") id: String, @Body body: IncidentUpdate): Incident
+
+    // ---- notifications ----------------------------------------------------
+    @GET("api/v1/notifications")
+    suspend fun notifications(
+        @Query("unread_only") unreadOnly: Boolean? = null,
+        @Query("severity") severity: String? = null,
+        @Query("incident_id") incidentId: String? = null,
+        @Query("limit") limit: Int? = null,
+    ): PageOf<Notification>
+
+    @GET("api/v1/notifications/counts")
+    suspend fun notificationCounts(): NotificationCounts
+
+    @POST("api/v1/notifications/{id}/read")
+    suspend fun markNotificationRead(@Path("id") id: String): Notification
+
+    @POST("api/v1/notifications/read-all")
+    suspend fun markAllNotificationsRead(): MarkAllReadResponse
+
     // ---- compliance -------------------------------------------------------
     @GET("api/v1/compliance/posture")
     suspend fun compliancePosture(): CompliancePosture
@@ -225,6 +268,74 @@ data class CompliancePosture(
     val gaps: List<String> = emptyList(),
     @SerialName("next_actions") val nextActions: List<String> = emptyList(),
 )
+
+@Serializable
+data class Incident(
+    val id: String,
+    @SerialName("site_id") val siteId: String,
+    val reference: String,
+    val title: String,
+    val summary: String? = null,
+    val severity: String,
+    /** One of the server's states: new, acknowledged, investigating,
+     *  resolved, false_positive, closed. The client never invents others. */
+    val state: String,
+    @SerialName("event_count") val eventCount: Int = 0,
+    @SerialName("first_event_at") val firstEventAt: String? = null,
+    @SerialName("last_event_at") val lastEventAt: String? = null,
+    val channels: List<String> = emptyList(),
+    @SerialName("assignee_id") val assigneeId: String? = null,
+    @SerialName("acknowledged_at") val acknowledgedAt: String? = null,
+    @SerialName("resolved_at") val resolvedAt: String? = null,
+    @SerialName("resolution_note") val resolutionNote: String? = null,
+    @SerialName("escalation_level") val escalationLevel: Int = 0,
+    @SerialName("legal_hold") val legalHold: Boolean = false,
+    @SerialName("created_at") val createdAt: String? = null,
+)
+
+@Serializable
+data class IncidentUpdate(
+    val state: String? = null,
+    @SerialName("assignee_id") val assigneeId: String? = null,
+    @SerialName("resolution_note") val resolutionNote: String? = null,
+    val severity: String? = null,
+)
+
+/** One rung of the event -> incident -> notification -> action -> resolution chain. */
+@Serializable
+data class TimelineEntry(
+    val at: String,
+    val kind: String,
+    val title: String,
+    val detail: String? = null,
+    @SerialName("actor_id") val actorId: String? = null,
+    @SerialName("ref_id") val refId: String? = null,
+)
+
+@Serializable
+data class Notification(
+    val id: String,
+    val channel: String,
+    val title: String,
+    val body: String? = null,
+    val severity: String = "medium",
+    @SerialName("deep_link") val deepLink: String? = null,
+    @SerialName("event_id") val eventId: String? = null,
+    @SerialName("incident_id") val incidentId: String? = null,
+    /** queued | sent | delivered | failed | provider_not_configured.
+     *  Displayed verbatim: the app never implies a delivery that did not happen. */
+    val status: String = "queued",
+    val provider: String? = null,
+    val attempts: Int = 0,
+    @SerialName("sent_at") val sentAt: String? = null,
+    @SerialName("delivered_at") val deliveredAt: String? = null,
+    @SerialName("read_at") val readAt: String? = null,
+    @SerialName("failed_reason") val failedReason: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+)
+
+@Serializable data class NotificationCounts(val unread: Int = 0, val total: Int = 0)
+@Serializable data class MarkAllReadResponse(val updated: Int = 0)
 
 /** RFC 9457 Problem Details. `hints` carry the operator's next action. */
 @Serializable

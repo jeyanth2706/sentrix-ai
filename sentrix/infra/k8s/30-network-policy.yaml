@@ -33,3 +33,27 @@ spec:
     # Outbound HTTPS for payment gateways and notification providers.
     - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}}]
       ports: [{port: 443, protocol: TCP}]
+---
+# The notification dispatcher is covered by default-deny like everything else,
+# so without this it could not reach the database, let alone a provider. It
+# needs no ingress at all: nothing calls it, it drains a queue.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: notification-worker-policy, namespace: sentrix}
+spec:
+  podSelector: {matchLabels: {app: sentrix-notification-worker}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to: [{podSelector: {matchLabels: {app: postgres}}}]
+      ports: [{port: 5432, protocol: TCP}]
+    - to: [{podSelector: {matchLabels: {app: redis}}}]
+      ports: [{port: 6379, protocol: TCP}]
+    # DNS
+    - to: [{namespaceSelector: {}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    # Outbound HTTPS to FCM, SMS, WhatsApp, SMTP-over-TLS and customer
+    # webhooks. RFC1918 is excluded so a tenant cannot aim a webhook at an
+    # internal service and use us as a confused deputy.
+    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}}]
+      ports: [{port: 443, protocol: TCP}]

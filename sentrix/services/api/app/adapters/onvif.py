@@ -77,6 +77,48 @@ def _wsse_header(username: str, password: str) -> str:
     )
 
 
+def _video_source_token(profile: ET.Element) -> str | None:
+    """The physical input a media profile is bound to.
+
+    ONVIF binds each media profile to a VideoSourceConfiguration, which in
+    turn names a SourceToken. On a recorder that token is the channel; on a
+    single-sensor camera every profile names the same one. Firmware that
+    omits the binding returns ``None``, which callers must treat as "unknown
+    grouping", never as "one channel confirmed".
+    """
+    cfg = profile.find(".//tt:VideoSourceConfiguration", NS)
+    if cfg is None:
+        return None
+    src = cfg.find("tt:SourceToken", NS)
+    if src is not None and src.text and src.text.strip():
+        return src.text.strip()
+    # Some firmwares carry the input identity only on the configuration
+    # token itself (ch1_vsc, VideoSourceConfig_2, …).
+    token = cfg.get("token")
+    return token.strip() if token and token.strip() else None
+
+
+def _group_by_source(profiles: list[dict[str, Any]]) -> list[tuple[str | None, list[dict]]]:
+    """Group media profiles into one entry per physical video input.
+
+    Order is stable and follows the source token's natural ordering where it
+    embeds a number (ch1, ch2, … ch10 rather than ch1, ch10, ch2), because an
+    installer matches on-screen channel numbers against the labels stuck to
+    the recorder's inputs.
+    """
+    groups: dict[str | None, list[dict[str, Any]]] = {}
+    for p in profiles:
+        groups.setdefault(p.get("source"), []).append(p)
+
+    def sort_key(token: str | None) -> tuple[int, int, str]:
+        if token is None:
+            return (1, 0, "")
+        digits = re.findall(r"\d+", token)
+        return (0, int(digits[-1]) if digits else 0, token)
+
+    return [(tok, groups[tok]) for tok in sorted(groups, key=sort_key)]
+
+
 @registry.register
 class OnvifAdapter(DeviceAdapter):
     """ONVIF Profile S / G / T over SOAP. The universal fallback."""
@@ -185,48 +227,94 @@ class OnvifAdapter(DeviceAdapter):
                     "fps": int(rate.text) if rate is not None and rate.text else 0,
                     "ptz": ptz is not None,
                     "audio": audio is not None,
+                    # Which physical input this profile is bound to. On an NVR
+                    # or DVR every recorded camera is a distinct source token;
+                    # on a single-sensor IP camera every profile shares one.
+                    "source": _video_source_token(p),
                 }
             )
-        # Highest resolution first → index 0 is the main stream.
+        # Highest resolution first → index 0 of each source is its main stream.
         out.sort(key=lambda x: x["width"] * x["height"], reverse=True)
         self._profiles = out
         return out
 
     async def enumerate_channels(self) -> list[ChannelInfo]:
+        """Every video input on the device, not just the first one.
+
+        An NVR or DVR publishes one ONVIF media profile per input per stream
+        quality, so a 16-channel recorder answers ``GetProfiles`` with 32
+        profiles that differ only by the *video source* they are bound to.
+        Reading the first profile and stopping reports a 16-channel recorder
+        as a one-camera device — which is exactly how an installer ends up
+        onboarding one camera out of sixteen and not noticing.
+
+        Profiles are therefore grouped by their VideoSourceConfiguration
+        source token. A single-sensor IP camera has one group and still
+        returns exactly one channel, so camera behaviour is unchanged.
+        """
         profiles = await self._load_profiles()
         if not profiles:
             return [ChannelInfo(index=0, name="Channel 1")]
 
-        main = profiles[0]
-        sub = profiles[1] if len(profiles) > 1 else None
-        main_uri = await self._stream_uri(main["token"])
-        sub_uri = await self._stream_uri(sub["token"]) if sub else None
+        groups = _group_by_source(profiles)
+        if len(groups) == 1 and groups[0][0] is None and len(profiles) > 1:
+            # Firmware that omits the source binding entirely. We cannot tell
+            # a 16-channel recorder from a camera with 16 stream profiles, so
+            # we do not guess — one channel, and a quirk that makes the
+            # ambiguity visible instead of silently under-reporting.
+            self.quirks.add(Quirk.ONVIF_NO_VIDEO_SOURCE_TOKEN)
 
-        ch = ChannelInfo(
-            index=0,
-            name=main["name"] or "Channel 1",
-            is_ptz=main["ptz"],
-            has_audio=main["audio"],
-            main_stream=StreamProfile(
-                uri=main_uri,
-                codec=main["encoding"],
-                width=main["width"],
-                height=main["height"],
-                fps=main["fps"],
-            ),
-        )
-        if sub and sub_uri:
-            ch.sub_stream = StreamProfile(
-                uri=sub_uri,
-                codec=sub["encoding"],
-                width=sub["width"],
-                height=sub["height"],
-                fps=sub["fps"],
-                is_substream=True,
+        channels: list[ChannelInfo] = []
+        for index, (_source, members) in enumerate(groups):
+            main = members[0]
+            sub = members[1] if len(members) > 1 else None
+            try:
+                main_uri = await self._stream_uri(main["token"])
+            except Exception as exc:
+                # One dead input on a recorder must not lose the other fifteen.
+                log.debug(
+                    "onvif_stream_uri_failed",
+                    host=self.host,
+                    profile=main["token"],
+                    error=str(exc)[:120],
+                )
+                channels.append(
+                    ChannelInfo(index=index, name=main["name"] or f"Channel {index + 1}")
+                )
+                continue
+
+            ch = ChannelInfo(
+                index=index,
+                name=main["name"] or f"Channel {index + 1}",
+                is_ptz=any(m["ptz"] for m in members),
+                has_audio=any(m["audio"] for m in members),
+                main_stream=StreamProfile(
+                    uri=main_uri,
+                    codec=main["encoding"],
+                    width=main["width"],
+                    height=main["height"],
+                    fps=main["fps"],
+                ),
             )
-            if sub["width"] and sub["width"] < 640:
-                self.quirks.add(Quirk.SUBSTREAM_LOW_RES)
-        return [ch]
+            if sub:
+                try:
+                    sub_uri = await self._stream_uri(sub["token"])
+                except Exception:
+                    sub_uri = ""
+                if sub_uri:
+                    ch.sub_stream = StreamProfile(
+                        uri=sub_uri,
+                        codec=sub["encoding"],
+                        width=sub["width"],
+                        height=sub["height"],
+                        fps=sub["fps"],
+                        is_substream=True,
+                    )
+                    if sub["width"] and sub["width"] < 640:
+                        self.quirks.add(Quirk.SUBSTREAM_LOW_RES)
+            channels.append(ch)
+
+        return channels or [ChannelInfo(index=0, name="Channel 1")]
 
     async def _stream_uri(self, profile_token: str) -> str:
         body = (

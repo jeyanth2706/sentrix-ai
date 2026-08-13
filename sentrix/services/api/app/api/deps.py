@@ -25,6 +25,7 @@ from app.core.exceptions import (
 from app.core.logging import get_logger, org_id_ctx, user_id_ctx
 from app.core.permissions import GATED_SKILLS, Permission, permissions_for_roles
 from app.core.security import decode_token, hash_api_key
+from app.core.shared_state import get_store
 from app.models.compliance import DPIARecord, LegalAttestation
 from app.models.tenancy import ApiKey, Membership, Organization, Site, User
 from app.schemas.tenancy import CurrentUser
@@ -288,23 +289,16 @@ async def verify_site_access(
 
 # ----------------------------------------------------------- rate limiting
 class RateLimiter:
-    """In-process sliding-window limiter.
+    """Sliding-window limiter over the shared store.
 
-    Redis-backed in production (see infra); this keeps local dev and the test
-    suite dependency-free while enforcing identical semantics.
+    Backed by Redis in deployment so the window is shared across API replicas
+    — an in-process window silently multiplies every limit by the replica
+    count. The store falls back to an in-process backend for local dev and
+    the test suite, with identical semantics.
     """
 
-    def __init__(self) -> None:
-        self._hits: dict[str, list[float]] = {}
-
-    def check(self, key: str, limit: int, window_s: int = 60) -> tuple[bool, int]:
-        now = datetime.now(UTC).timestamp()
-        bucket = [t for t in self._hits.get(key, []) if now - t < window_s]
-        if len(bucket) >= limit:
-            return False, 0
-        bucket.append(now)
-        self._hits[key] = bucket
-        return True, limit - len(bucket)
+    async def check(self, key: str, limit: int, window_s: int = 60) -> tuple[bool, int]:
+        return await get_store().hit_window(f"sentrix:ratelimit:{key}", limit, window_s)
 
 
 _limiter = RateLimiter()
@@ -316,7 +310,7 @@ class RateLimit:
 
     async def __call__(self, request: Request, user: CurrentUserDep) -> None:
         key = f"{user.org_id or 'anon'}:{request.url.path}"
-        ok, _remaining = _limiter.check(key, self.per_minute)
+        ok, _remaining = await _limiter.check(key, self.per_minute)
         if not ok:
             raise RateLimited(
                 f"Rate limit of {self.per_minute} requests/minute exceeded for this endpoint.",

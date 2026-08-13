@@ -319,6 +319,241 @@ class EdgeEnrollment(SentrixModel):
     qr_payload: str = Field(description="Encode as QR for 3-tap installer provisioning.")
 
 
+class CapabilityFeatureOut(SentrixModel):
+    """One row of the capability matrix."""
+
+    label: str
+    group: str
+    state: str = Field(description="supported | unsupported | unknown. Never inferred from a port.")
+    source: str = Field(description="What produced the verdict: probe, platform, channel_metadata…")
+    note: str | None = None
+    essential: bool = False
+
+
+class CapabilityMatrixOut(SentrixModel):
+    features: dict[str, CapabilityFeatureOut]
+    summary: dict[str, int]
+    usable_for_ai: bool
+    blocking_gaps: list[str] = Field(default_factory=list)
+    quirks: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    adapter_id: str | None = None
+    probed_at: str | None = None
+    probe_performed: bool = Field(
+        default=False,
+        description="False means nothing was tested. Every feature reads 'unknown', "
+        "which is not the same as unsupported.",
+    )
+
+
+class BrandIdentityOut(SentrixModel):
+    """Brand as bought, brand as detected, and the OEM behind a rebadge."""
+
+    brand_purchased: str | None = None
+    brand_detected: str | None = None
+    oem_lineage: str | None = None
+    manufacturer: str | None = Field(default=None, description="What the customer is shown.")
+    model: str | None = None
+    adapter_id: str | None = None
+    identification_confidence: float | None = None
+    identification_evidence: dict[str, Any] = Field(default_factory=dict)
+    brand_conflict: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class VerifyCredentialsRequest(SentrixModel):
+    """Test credentials against a discovered device before onboarding it."""
+
+    site_id: uuid.UUID
+    ip_address: str
+    credentials: DeviceCredentialsIn
+    ports: dict[str, int] | None = None
+    node_id: uuid.UUID | None = Field(
+        default=None, description="Defaults to the site's edge node."
+    )
+
+
+class VerifyCredentialsResult(SentrixModel):
+    verified: bool
+    ip_address: str
+    identity: BrandIdentityOut | None = None
+    capabilities: CapabilityMatrixOut | None = None
+    channels_found: int = 0
+    channels: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    message: str
+
+
+class OnboardDeviceRequest(SentrixModel):
+    """Create a device from a completed, credential-verified probe."""
+
+    site_id: uuid.UUID
+    ip_address: str
+    credentials: DeviceCredentialsIn
+    display_name: str | None = None
+    purchased_brand: str | None = Field(
+        default=None,
+        description="The brand the customer bought. Never overwritten by detection.",
+    )
+    ports: dict[str, int] | None = None
+    node_id: uuid.UUID | None = None
+    channel_indexes: list[int] | None = Field(
+        default=None, description="Subset of channels to enable. All when omitted."
+    )
+    enable_ai: bool = False
+    ownership_affirmed: bool
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError(
+                "Confirm you are authorised to connect this device before onboarding it."
+            )
+        return v
+
+
+class OnboardDeviceResult(SentrixModel):
+    device_id: uuid.UUID
+    display_name: str
+    state: str
+    identity: BrandIdentityOut
+    capabilities: CapabilityMatrixOut
+    channels: list[ChannelOut] = Field(default_factory=list)
+    channels_created: int = 0
+    billing_synced: bool = False
+    credential_weak: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+class HealthMetricOut(SentrixModel):
+    """One health reading, or an honest statement that there is none."""
+
+    label: str
+    state: str = Field(
+        description="ok | warn | bad | unknown. 'unknown' means never measured — "
+        "it is not a failure and must not be rendered as one."
+    )
+    value: Any = None
+    unit: str | None = None
+    detail: str | None = None
+
+
+class DeviceHealthOut(SentrixModel):
+    """Device health assembled from stored observations only.
+
+    Nothing here is synthesised. ``online`` is deliberately nullable: when the
+    owning edge node is not checked in, the platform genuinely does not know
+    whether the camera is up, and says so rather than guessing.
+    """
+
+    device_id: uuid.UUID
+    display_name: str
+    state: str
+    online: bool | None = Field(
+        default=None, description="null means unknown — not offline."
+    )
+    last_seen_at: datetime | None = None
+    last_seen_human: str | None = None
+    checked_at: datetime
+    source: str = Field(description="What the verdict was derived from.")
+    metrics: dict[str, HealthMetricOut] = Field(default_factory=dict)
+    channels_total: int = 0
+    channels_with_stream: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+class ConnectivityTestResult(SentrixModel):
+    device_id: uuid.UUID
+    reachable: bool
+    checked_at: datetime
+    channels_tested: int = 0
+    channels_ok: int = 0
+    details: list[dict[str, Any]] = Field(default_factory=list)
+    message: str
+
+
+class EdgeCommandResult(SentrixModel):
+    """An edge node reporting the outcome of a queued command.
+
+    Posted back over the node-token-authenticated result endpoint. The agent
+    never returns credentials here — only what it observed.
+    """
+
+    command_id: uuid.UUID
+    ok: bool
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = Field(default=None, max_length=1000)
+    duration_ms: int | None = None
+
+
+class EdgeCommandOut(SentrixModel):
+    id: uuid.UUID
+    node_id: uuid.UUID
+    kind: str
+    status: str
+    job_id: uuid.UUID | None = None
+    attempts: int = 0
+    created_at: datetime
+    dispatched_at: datetime | None = None
+    completed_at: datetime | None = None
+    error: str | None = None
+    # What the node was asked to do (which IP, which ports). An operator
+    # diagnosing "the scan did nothing" needs this. It is always passed
+    # through DeviceProvisioningService.redact() first, so no credential
+    # material — plaintext or ciphertext — reaches this field.
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class EdgeDiscoveryRequest(SentrixModel):
+    """Ask an edge node to scan the camera network it sits on.
+
+    The cloud cannot reach RFC1918 address space at a customer site, so this
+    is the only discovery path that works in production. ``node_id`` is
+    optional: with one node at the site the choice is unambiguous.
+    """
+
+    node_id: uuid.UUID | None = None
+    subnets: list[str] | None = Field(
+        default=None,
+        max_length=4,
+        description="CIDR blocks. Defaults to the node's own local subnets.",
+    )
+    targets: list[str] | None = Field(
+        default=None,
+        max_length=256,
+        description="Explicit IPs or hostnames, for sites where scanning is not permitted.",
+    )
+    use_ws_discovery: bool = True
+    port_scan: bool = True
+    probe_capabilities: bool = Field(
+        default=True,
+        description="Run real UDAL capability probes rather than inferring from open ports.",
+    )
+    ownership_affirmed: bool = Field(
+        description="Required. You must be authorised to scan this network."
+    )
+
+    @field_validator("ownership_affirmed")
+    @classmethod
+    def _must_affirm(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError(
+                "Network discovery requires an explicit affirmation that you are "
+                "authorised to scan the target network."
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _needs_a_target(self) -> EdgeDiscoveryRequest:
+        if not self.use_ws_discovery and not self.subnets and not self.targets:
+            raise ValueError(
+                "Provide subnets or targets, or enable WS-Discovery — otherwise "
+                "there is nothing to scan."
+            )
+        return self
+
+
 class EdgeHeartbeat(SentrixModel):
     agent_version: str
     model_bundle_version: str | None = None

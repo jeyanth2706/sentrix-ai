@@ -67,9 +67,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         languages=settings.SUPPORTED_LANGUAGES,
     )
     from app.adapters import registry
+    from app.core.shared_state import get_store, reset_store
 
     log.info("adapters_loaded", count=len(registry.all()))
+    log.info("shared_state_ready", backend=get_store().backend)
     yield
+    await reset_store()
     await dispose_engine()
     log.info("shutdown")
 

@@ -49,6 +49,7 @@ spec:
           env:
             - {name: POSTGRES_HOST, value: postgres.sentrix.svc.cluster.local}
             - {name: REDIS_URL, value: "redis://redis.sentrix.svc.cluster.local:6379/0"}
+            - {name: REDIS_ENABLED, value: "true"}
             - {name: AI_SERVICE_URL, value: "http://sentrix-ai.sentrix.svc.cluster.local:8100"}
           resources:
             requests: {cpu: 500m, memory: 1Gi}

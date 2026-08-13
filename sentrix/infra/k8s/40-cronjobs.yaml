@@ -57,3 +57,26 @@ spec:
               envFrom:
                 - configMapRef: {name: sentrix-config}
                 - secretRef: {name: sentrix-secrets}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: device-health, namespace: sentrix}
+spec:
+  # Every 5 minutes. Devices are aged out of ACTIVE only after the service's
+  # own 15-minute stale window, so this cadence costs three cheap passes per
+  # decision rather than delaying the verdict.
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: device-health
+              image: ghcr.io/gridvane/sentrix-api:1.0.0
+              command: ["python", "-m", "app.workers.device_health"]
+              envFrom:
+                - configMapRef: {name: sentrix-config}
+                - secretRef: {name: sentrix-secrets}

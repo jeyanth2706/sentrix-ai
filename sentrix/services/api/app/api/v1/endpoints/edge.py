@@ -28,10 +28,12 @@ from app.core.logging import get_logger
 from app.core.permissions import Permission
 from app.core.security import create_token, decode_token
 from app.models.ai import ChannelSkill
-from app.models.device import Channel, Device, DeviceTelemetry, EdgeNode
-from app.models.enums import DeviceState
+from app.models.device import Channel, Device, DeviceTelemetry, EdgeCommand, EdgeNode
+from app.models.enums import DeviceState, EdgeCommandKind, EdgeCommandStatus
 from app.schemas.common import OkResponse
 from app.schemas.device import (
+    EdgeCommandOut,
+    EdgeCommandResult,
     EdgeEnrollment,
     EdgeHeartbeat,
     EdgeNodeCreate,
@@ -39,6 +41,10 @@ from app.schemas.device import (
     TelemetryBatch,
 )
 from app.services.audit import AuditService
+from app.services.device_health import TERMINAL_STATES as HEALTH_TERMINAL_STATES
+from app.services.device_provisioning import DeviceProvisioningService
+from app.services.edge_commands import EdgeCommandService
+from app.services.edge_discovery import EdgeDiscoveryService
 
 log = get_logger(__name__)
 router = APIRouter()
@@ -250,12 +256,131 @@ async def heartbeat(payload: EdgeHeartbeat, db: DbSession, node: EdgeNodeDep) ->
             }
         )
 
+    # Queued work (discovery, probes, credential verification) is merged into
+    # the same array. The advisory commands above are recomputed every poll
+    # and safe to lose; these are persisted rows that must not be.
+    queued = await EdgeCommandService(db).claim_for_node(node)
+    commands.extend(EdgeCommandService.to_wire(c) for c in queued)
+
     return {
         "acknowledged_at": now.isoformat(),
         "next_heartbeat_s": 15,
         "commands": commands,
         "config_version": node.model_bundle_version or "2026.07",
     }
+
+
+@router.post(
+    "/edge/commands/result",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Return the outcome of a queued command",
+)
+async def submit_command_result(
+    payload: EdgeCommandResult, db: DbSession, node: EdgeNodeDep
+) -> dict[str, Any]:
+    """The acknowledgement half of the command channel.
+
+    Before this existed, commands were fire-and-forget: nothing recorded
+    whether a node ran the work or what it found. Discovery results arrive
+    here and are folded into the job the installer is polling.
+
+    Scoped to the node that owns the command, not merely to the organisation,
+    so one site's node cannot acknowledge or read another site's work.
+    """
+    svc = EdgeCommandService(db)
+    cmd = await svc.get_for_node(payload.command_id, node)
+    if cmd is None:
+        raise NotFound("Command not found for this node.")
+
+    if cmd.status in (str(EdgeCommandStatus.SUCCEEDED), str(EdgeCommandStatus.FAILED)):
+        # Duplicate acknowledgement after a retried upload. Idempotent.
+        return {"accepted": True, "duplicate": True, "status": cmd.status}
+
+    await svc.complete(cmd, ok=payload.ok, result=payload.result, error=payload.error)
+
+    if cmd.kind == str(EdgeCommandKind.DISCOVER) and cmd.job_id:
+        await EdgeDiscoveryService(db).ingest_results(
+            job_id=cmd.job_id,
+            node=node,
+            ok=payload.ok,
+            result=payload.result,
+            error=payload.error,
+        )
+
+    return {"accepted": True, "duplicate": False, "status": cmd.status}
+
+
+@router.get(
+    "/edge/commands/{command_id}/credentials",
+    summary="Fetch the credentials for a queued command (called by the node)",
+)
+async def fetch_command_credentials(
+    command_id: uuid.UUID, db: DbSession, node: EdgeNodeDep
+) -> dict[str, Any]:
+    """Hand the device password to the node that must use it.
+
+    Credentials are stored encrypted in the command payload and are never
+    included in the heartbeat response, so they do not end up in request
+    logs, database dumps, or an operator's view of the queue. The node
+    fetches them here instead: authenticated with its own token, scoped to a
+    single command it owns, and only while that command is still live.
+    """
+    svc = EdgeCommandService(db)
+    cmd = await svc.get_for_node(command_id, node)
+    if cmd is None:
+        raise NotFound("Command not found for this node.")
+    if cmd.status in (str(EdgeCommandStatus.SUCCEEDED), str(EdgeCommandStatus.FAILED)):
+        raise NotFound("This command has already been completed.")
+    if cmd.expires_at and cmd.expires_at < datetime.now(UTC):
+        raise NotFound("This command has expired.")
+
+    creds = DeviceProvisioningService(db).reveal_for_node(cmd)
+    # Deliberately not audited with the value, and never logged.
+    log.info(
+        "edge_command_credentials_fetched",
+        command_id=str(cmd.id),
+        node_id=str(node.id),
+        kind=cmd.kind,
+    )
+    return creds
+
+
+@router.get(
+    "/edge/nodes/{node_id}/commands",
+    response_model=list[EdgeCommandOut],
+    dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
+    summary="Inspect the command queue for a node",
+)
+async def list_node_commands(
+    node_id: uuid.UUID,
+    db: DbSession,
+    org_id: OrgId,
+    limit: int = 50,
+) -> list[EdgeCommandOut]:
+    """Operator view of queued/dispatched work — used when an installer
+    reports that a scan 'did nothing'."""
+    node = await db.get(EdgeNode, node_id)
+    if not node or node.org_id != org_id:
+        raise NotFound(f"Edge node {node_id} not found in this organisation.")
+    rows = list(
+        (
+            await db.execute(
+                select(EdgeCommand)
+                .where(EdgeCommand.node_id == node_id)
+                .order_by(EdgeCommand.created_at.desc())
+                .limit(min(limit, 200))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[EdgeCommandOut] = []
+    for r in rows:
+        item = EdgeCommandOut.model_validate(r)
+        # Never expose credential material to an operator view, even encrypted.
+        item.payload = DeviceProvisioningService.redact(item.payload)
+        out.append(item)
+    return out
 
 
 @router.get("/edge/config", summary="Pull the channel and skill configuration for this site")
@@ -349,7 +474,13 @@ async def edge_config(db: DbSession, node: EdgeNodeDep) -> dict[str, Any]:
 )
 async def push_telemetry(batch: TelemetryBatch, db: DbSession, node: EdgeNodeDep) -> dict[str, int]:
     device = await db.get(Device, batch.device_id)
-    if not device or device.org_id != node.org_id:
+    # Site-scoped, not merely org-scoped: a node compromised at one branch
+    # must not be able to write health history for cameras at another branch
+    # of the same customer, which would let it forge "offline" for a site it
+    # cannot even see.
+    if not device or device.org_id != node.org_id or device.site_id != node.site_id:
+        raise NotFound("Device not found for this node.")
+    if device.deleted_at is not None:
         raise NotFound("Device not found for this node.")
 
     for point in batch.points:
@@ -375,13 +506,22 @@ async def push_telemetry(batch: TelemetryBatch, db: DbSession, node: EdgeNodeDep
 
     # Device state follows observed reachability, so the dashboard reflects
     # reality rather than the last thing a human clicked.
-    latest = batch.points[-1] if batch.points else None
-    if latest is not None and latest.reachable is not None:
-        device.last_seen_at = latest.ts if latest.reachable else device.last_seen_at
-        new_state = DeviceState.ACTIVE if latest.reachable else DeviceState.OFFLINE
-        if device.state != new_state:
-            device.state = new_state
-            device.state_changed_at = datetime.now(UTC)
+    # Only points that actually carry a reachability verdict may move state;
+    # a batch of pure image-quality samples says nothing about liveness.
+    latest = next(
+        (p for p in reversed(batch.points) if p.reachable is not None),
+        None,
+    )
+    if latest is not None:
+        # A decommissioned camera, or one still mid-onboarding, must not be
+        # dragged into ACTIVE by a stray telemetry batch from an agent that
+        # has not caught up with the removal.
+        if device.state not in HEALTH_TERMINAL_STATES:
+            device.last_seen_at = latest.ts if latest.reachable else device.last_seen_at
+            new_state = DeviceState.ACTIVE if latest.reachable else DeviceState.OFFLINE
+            if device.state != new_state:
+                device.state = new_state
+                device.state_changed_at = datetime.now(UTC)
 
     await db.flush()
     return {"accepted": len(batch.points)}

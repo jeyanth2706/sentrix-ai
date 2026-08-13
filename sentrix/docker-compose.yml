@@ -110,6 +110,7 @@ services:
     environment:
       POSTGRES_HOST: postgres
       REDIS_URL: redis://redis:6379/0
+      REDIS_ENABLED: "true"
       KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
       S3_ENDPOINT: http://minio:9000
       AI_SERVICE_URL: http://ai:8100
@@ -127,6 +128,26 @@ services:
       timeout: 5s
       start_period: 40s
       retries: 5
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Delivery must not happen inside the ingest request, so a worker drains the
+  # queue out of band. Without this container running locally, notifications
+  # stay 'queued' forever — which is the honest outcome, not a silent drop.
+  notification-worker:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: sentrix-notification-worker
+    env_file: [.env]
+    environment:
+      POSTGRES_HOST: postgres
+      REDIS_URL: redis://redis:6379/0
+      REDIS_ENABLED: "true"
+    depends_on:
+      postgres: {condition: service_healthy}
+      api: {condition: service_healthy}
+    command: ["python", "-m", "app.workers.notifications"]
     logging: *default-logging
     restart: unless-stopped
 
@@ -156,8 +177,10 @@ services:
   # included here so the full loop can be exercised locally.
   edge:
     build:
-      context: ./services/edge
-      dockerfile: Dockerfile
+      # Context is the repo root so the image can ship the UDAL adapter
+      # package alongside the agent (see services/edge/Dockerfile).
+      context: .
+      dockerfile: services/edge/Dockerfile
     container_name: sentrix-edge
     environment:
       SENTRIX_API: http://api:8000
@@ -176,7 +199,7 @@ services:
       dockerfile: Dockerfile
     container_name: sentrix-web
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
+      API_PROXY_TARGET: http://api:8000
       NODE_ENV: production
     ports: ["3000:3000"]
     depends_on:
