@@ -159,7 +159,9 @@ export interface Site {
 
 export interface Device {
   id: string;
+  org_id: string;
   site_id: string;
+  edge_node_id?: string | null;
   display_name: string;
   kind: string;
   identity: {
@@ -167,15 +169,28 @@ export interface Device {
     model?: string | null;
     oem_lineage?: string | null;
     firmware?: string | null;
+    serial?: string | null;
+    mac?: string | null;
   };
   ip_address?: string | null;
-  adapter?: { id: string; version: string; quirks: string[] } | null;
+  ports?: Record<string, number>;
+  adapter?: {
+    id: string;
+    version: string;
+    transport?: string | null;
+    quirks: string[];
+  } | null;
   capabilities?: { declared: string[]; effective: string[]; notes: string[] } | null;
   state: string;
   last_seen_at?: string | null;
   channel_count: number;
   cred_is_weak: boolean;
   compliance?: { status: string; note?: string | null } | null;
+  storage?: Record<string, unknown> | null;
+  installed_at?: string | null;
+  warranty_expires?: string | null;
+  location_note?: string | null;
+  created_at: string;
 }
 
 export interface DailyBrief {
@@ -342,6 +357,184 @@ export interface Page<T> {
   has_more: boolean;
 }
 
+// ------------------------------------------------------- installer flow
+/**
+ * A camera found on the site network. Nothing here is confirmed until
+ * credentials are tested — `manufacturer_guess` is exactly that, a guess from
+ * a network fingerprint, and the UI must not present it as established fact.
+ */
+export interface DiscoveredDevice {
+  ip: string;
+  port: number;
+  mac?: string | null;
+  manufacturer_guess?: string | null;
+  model_guess?: string | null;
+  onvif_url?: string | null;
+  open_ports: number[];
+  confidence: number;
+  suggested_adapter?: string | null;
+  already_managed?: boolean;
+  oem_lineage?: string | null;
+  discovery_methods?: string[];
+  requires_credentials?: boolean;
+  evidence?: Record<string, unknown>;
+}
+
+export type DiscoveryStatus =
+  | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface DiscoveryJob {
+  job_id: string;
+  site_id: string;
+  status: DiscoveryStatus | string;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at?: string | null;
+  scanned_hosts: number;
+  found: DiscoveredDevice[];
+  error?: string | null;
+  note?: string | null;
+  edge_node_id?: string | null;
+  edge_node_name?: string | null;
+  edge_node_online?: boolean;
+  subnets?: string[];
+  source?: string;
+}
+
+/** supported | unsupported | unknown. Never collapse unknown into unsupported. */
+export type CapabilityState = 'supported' | 'unsupported' | 'unknown';
+
+export interface CapabilityFeature {
+  label: string;
+  group: string;
+  state: CapabilityState | string;
+  source: string;
+  note?: string | null;
+  essential: boolean;
+}
+
+export interface CapabilityMatrix {
+  features: Record<string, CapabilityFeature>;
+  summary: { supported: number; unsupported: number; unknown: number; total: number };
+  usable_for_ai: boolean;
+  blocking_gaps: string[];
+  quirks: string[];
+  notes: string[];
+  adapter_id?: string | null;
+  probed_at?: string | null;
+  /** False means nothing was tested. Every feature reads unknown. */
+  probe_performed: boolean;
+}
+
+export interface BrandIdentity {
+  brand_purchased?: string | null;
+  brand_detected?: string | null;
+  oem_lineage?: string | null;
+  manufacturer?: string | null;
+  model?: string | null;
+  adapter_id?: string | null;
+  identification_confidence?: number | null;
+  identification_evidence?: Record<string, unknown>;
+  brand_conflict: boolean;
+  notes: string[];
+}
+
+export interface ProbedChannel {
+  index: number;
+  name: string;
+  is_ptz?: boolean;
+  has_audio?: boolean;
+  main_stream?: { uri?: string } | null;
+  sub_stream?: { uri?: string } | null;
+}
+
+export interface VerifyCredentialsResult {
+  verified: boolean;
+  ip_address: string;
+  identity?: BrandIdentity | null;
+  capabilities?: CapabilityMatrix | null;
+  channels_found: number;
+  channels: ProbedChannel[];
+  errors: string[];
+  message: string;
+}
+
+export interface OnboardResult {
+  device_id: string;
+  display_name: string;
+  state: string;
+  identity: BrandIdentity;
+  capabilities: CapabilityMatrix;
+  channels: Channel[];
+  channels_created: number;
+  billing_synced: boolean;
+  credential_weak: boolean;
+  warnings: string[];
+}
+
+export interface Channel {
+  id: string;
+  device_id: string;
+  channel_index: number;
+  display_name: string;
+  zone_label?: string | null;
+  building?: string | null;
+  floor?: string | null;
+  is_ptz: boolean;
+  has_audio: boolean;
+  ai_enabled: boolean;
+  health_score?: number | null;
+  last_frame_at?: string | null;
+  main_stream?: Record<string, unknown> | null;
+  sub_stream?: Record<string, unknown> | null;
+}
+
+export interface ConnectivityTest {
+  device_id: string;
+  reachable: boolean;
+  checked_at: string;
+  channels_tested: number;
+  channels_ok: number;
+  details: { channel_index?: number; name?: string; stream_available: boolean }[];
+  message: string;
+}
+
+export interface HealthMetric {
+  label: string;
+  /** ok | warn | bad | unknown — unknown is "never measured", not a failure. */
+  state: string;
+  value?: unknown;
+  unit?: string | null;
+  detail?: string | null;
+}
+
+export interface DeviceHealth {
+  device_id: string;
+  display_name: string;
+  state: string;
+  /** null means genuinely unknown. Never render null as offline. */
+  online: boolean | null;
+  last_seen_at?: string | null;
+  last_seen_human?: string | null;
+  checked_at: string;
+  source: string;
+  metrics: Record<string, HealthMetric>;
+  channels_total: number;
+  channels_with_stream: number;
+  notes: string[];
+}
+
+export interface EdgeNode {
+  id: string;
+  site_id: string;
+  name: string;
+  sku: string;
+  is_online: boolean;
+  last_heartbeat_at?: string | null;
+  ai_channel_capacity: number;
+  ai_channels_used: number;
+}
+
 // ------------------------------------------------------------------- api
 export const api = {
   auth: {
@@ -377,6 +570,70 @@ export const api = {
     adapters: () => get<{ count: number; adapters: unknown[]; guarantee: string }>('/adapters'),
     compatibility: (manufacturer?: string) =>
       get<unknown[]>(`/compatibility${manufacturer ? `?manufacturer=${manufacturer}` : ''}`),
+    update: (id: string, payload: Record<string, unknown>) =>
+      patch<Device>(`/devices/${id}`, payload),
+    remove: (id: string) => del<{ ok: boolean }>(`/devices/${id}`),
+
+    // ---- installer flow -------------------------------------------------
+    /** Capability matrix. Tri-state; unknown is never a synonym for missing. */
+    capabilities: (id: string) => get<CapabilityMatrix>(`/devices/${id}/capabilities`),
+    /** Live stream test through the edge node, using stored credentials. */
+    testConnectivity: (id: string) =>
+      post<ConnectivityTest>(`/devices/${id}/test-connectivity`),
+    /** Health assembled from stored observations only. */
+    health: (id: string) => get<DeviceHealth>(`/devices/${id}/health`),
+    /**
+     * Test a login against a camera before anything is created. The password
+     * is sent once, over TLS, and is never stored in the browser.
+     */
+    verifyCredentials: (payload: {
+      site_id: string;
+      ip_address: string;
+      credentials: { username: string; password: string };
+      ports?: Record<string, number>;
+      node_id?: string;
+    }) => post<VerifyCredentialsResult>('/devices/verify-credentials', payload),
+    /**
+     * The commit step. The backend re-probes through the edge node rather
+     * than trusting anything this client says a camera can do, so the
+     * frontend never duplicates device-creation logic.
+     */
+    onboard: (payload: {
+      site_id: string;
+      ip_address: string;
+      credentials: { username: string; password: string };
+      display_name?: string;
+      purchased_brand?: string;
+      ports?: Record<string, number>;
+      node_id?: string;
+      channel_indexes?: number[];
+      enable_ai?: boolean;
+      ownership_affirmed: boolean;
+    }) => post<OnboardResult>('/devices/onboard', payload),
+    channels: (params?: Record<string, string>) =>
+      get<Page<Channel>>(`/channels${params ? `?${new URLSearchParams(params)}` : ''}`),
+  },
+  discovery: {
+    /** Queue a scan on the site's edge node. Returns immediately with a job. */
+    start: (
+      siteId: string,
+      payload: {
+        ownership_affirmed: boolean;
+        subnets?: string[];
+        targets?: string[];
+        use_ws_discovery?: boolean;
+        port_scan?: boolean;
+        probe_capabilities?: boolean;
+        node_id?: string;
+      },
+    ) => post<{ job_id: string; poll_url: string }>(`/sites/${siteId}/edge-discovery`, payload),
+    /** Poll a running job. Strictly tenant-scoped by the API. */
+    job: (jobId: string) => get<DiscoveryJob>(`/discovery/${jobId}`),
+    /** Recent scans for a site, newest first. */
+    forSite: (siteId: string) => get<DiscoveryJob[]>(`/sites/${siteId}/discovery-jobs`),
+  },
+  edge: {
+    nodes: () => get<EdgeNode[]>('/edge/nodes'),
   },
   ai: {
     skills: (params?: Record<string, string>) =>

@@ -426,6 +426,43 @@ class OnboardDeviceResult(SentrixModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class HealthMetricOut(SentrixModel):
+    """One health reading, or an honest statement that there is none."""
+
+    label: str
+    state: str = Field(
+        description="ok | warn | bad | unknown. 'unknown' means never measured — "
+        "it is not a failure and must not be rendered as one."
+    )
+    value: Any = None
+    unit: str | None = None
+    detail: str | None = None
+
+
+class DeviceHealthOut(SentrixModel):
+    """Device health assembled from stored observations only.
+
+    Nothing here is synthesised. ``online`` is deliberately nullable: when the
+    owning edge node is not checked in, the platform genuinely does not know
+    whether the camera is up, and says so rather than guessing.
+    """
+
+    device_id: uuid.UUID
+    display_name: str
+    state: str
+    online: bool | None = Field(
+        default=None, description="null means unknown — not offline."
+    )
+    last_seen_at: datetime | None = None
+    last_seen_human: str | None = None
+    checked_at: datetime
+    source: str = Field(description="What the verdict was derived from.")
+    metrics: dict[str, HealthMetricOut] = Field(default_factory=dict)
+    channels_total: int = 0
+    channels_with_stream: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
 class ConnectivityTestResult(SentrixModel):
     device_id: uuid.UUID
     reachable: bool

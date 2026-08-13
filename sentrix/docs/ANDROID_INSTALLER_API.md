@@ -31,6 +31,7 @@ endpoints.
 | 8 | Finish | `/api/v1/devices/onboard` | `POST` |
 | 9 | Post-install check | `/api/v1/devices/{device_id}/test-connectivity` | `POST` |
 | — | Re-inspect later | `/api/v1/devices/{device_id}/capabilities` | `GET` |
+| — | Device health | `/api/v1/devices/{device_id}/health` | `GET` |
 | — | Recent jobs | `/api/v1/sites/{site_id}/discovery-jobs` | `GET` |
 
 All endpoints require `Authorization: Bearer <access_token>` and are
@@ -341,6 +342,52 @@ GET /api/v1/devices/{device_id}/capabilities
 
 Returns the stored `CapabilityMatrixOut`. If the device was never probed, every
 feature comes back `unknown` — the endpoint never fabricates `unsupported`.
+
+```
+GET /api/v1/devices/{device_id}/health
+```
+
+Added in milestone 3. Health assembled from stored observations only — edge
+telemetry, the owning node's heartbeat and the device record. Nothing is
+synthesised.
+
+### DeviceHealthOut
+
+```json
+{
+  "device_id": "…",
+  "display_name": "Front Gate",
+  "state": "active",
+  "online": true,
+  "last_seen_at": "2026-08-13T09:14:00Z",
+  "last_seen_human": "2m",
+  "checked_at": "2026-08-13T09:16:00Z",
+  "source": "telemetry",
+  "channels_total": 4,
+  "channels_with_stream": 3,
+  "metrics": {
+    "reachability": { "label": "Connection", "state": "ok", "value": true,
+                      "unit": null, "detail": "Reported reachable 2m ago." },
+    "latency":      { "label": "Network latency", "state": "unknown", "value": null,
+                      "unit": null, "detail": "This device does not report round-trip latency." }
+  },
+  "notes": []
+}
+```
+
+Two client rules, both load-bearing:
+
+* **`online` is nullable.** `null` means the platform genuinely does not know —
+  usually the site's edge node is not checked in. Render it as "Status unknown",
+  never as offline; the appliance being quiet is not a camera fault.
+* **`metrics[*].state == "unknown"` means never measured.** Render it as "Not
+  reported", never as `0`. A zero latency reading and an absent one look
+  identical on screen and mean opposite things.
+
+Metric `state` is one of `ok`, `warn`, `bad`, `unknown`. Keys present today:
+`reachability`, `monitored_by`, `latency`, `packet_loss`, `storage`,
+`recording`, `channels`. Treat the map as open — render unknown keys from their
+server-supplied `label`.
 
 ---
 

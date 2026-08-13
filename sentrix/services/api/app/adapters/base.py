@@ -67,6 +67,11 @@ class Quirk(StrEnum):
     UTF8_UNSUPPORTED = "utf8_unsupported"
     PROFILE_G_PARTIAL = "profile_g_partial"
     H265_ONLY_MAIN = "h265_only_main"
+    # The device returned ONVIF media profiles but bound none of them to a
+    # video source, so the recorder's inputs cannot be told apart. Channel
+    # enumeration falls back to a single channel and is reported as possibly
+    # incomplete rather than silently under-counted.
+    ONVIF_NO_VIDEO_SOURCE_TOKEN = "onvif_no_video_source_token"
 
 
 @dataclass(slots=True)

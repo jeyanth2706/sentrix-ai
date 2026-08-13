@@ -56,6 +56,7 @@ from app.schemas.device import (
     CompatibilityEntry,
     ConnectivityTestResult,
     DeviceCreate,
+    DeviceHealthOut,
     DeviceIdentityOut,
     DeviceOut,
     DeviceUpdate,
@@ -72,6 +73,7 @@ from app.schemas.device import (
 from app.services.audit import AuditAction, AuditService
 from app.services.billing import BillingService
 from app.services.capabilities import build_matrix, unknown_matrix
+from app.services.device_health import DeviceHealthService
 from app.services.device_identity import resolve_identity
 from app.services.device_provisioning import DeviceProvisioningService
 from app.services.discovery import DiscoveryJobService, DiscoverySource
@@ -808,6 +810,34 @@ async def diagnose_device(
         raise NotFound(f"Device {device_id} not found.")
     report = await HealthService(db).diagnose_device(device_id)
     return DiagnosticOut(**report)
+
+
+@router.get(
+    "/devices/{device_id}/health",
+    response_model=DeviceHealthOut,
+    dependencies=[Depends(RequirePermission(Permission.DEVICE_READ))],
+    summary="Device health from stored observations",
+)
+async def device_health(
+    device_id: uuid.UUID, db: DbSession, org_id: OrgId
+) -> DeviceHealthOut:
+    """What the platform actually knows about this device's condition.
+
+    Every figure here comes from a stored observation — edge telemetry, the
+    owning node's heartbeat, the device record itself. Metrics the hardware
+    never reported read ``unknown`` with the reason attached, rather than
+    defaulting to zero, because "0 ms latency" and "no latency data" look
+    identical on a dashboard and mean opposite things.
+
+    ``online`` is nullable on purpose. When the site's edge node is not
+    checked in, the camera's state is genuinely unknown; reporting it offline
+    would blame the camera for the appliance's outage.
+    """
+    d = await db.get(Device, device_id)
+    if not d or d.deleted_at or d.org_id != org_id:
+        raise NotFound(f"Device {device_id} not found.")
+    health = await DeviceHealthService(db).for_device(d)
+    return DeviceHealthOut(**health.as_dict())
 
 
 @router.delete(

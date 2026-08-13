@@ -52,7 +52,7 @@ export default function DevicesPage() {
               : 'Loading adapters…'}
           </p>
         </div>
-        <a className="btn-primary" href="/devices/discover">Find cameras</a>
+        <a className="btn-primary" href="/devices/discover">Scan Network</a>
       </header>
 
       <div className="grid gap-4 sm:grid-cols-3">
@@ -133,12 +133,12 @@ function EmptyState({ filter }: { filter: string }) {
     <div className="card p-10 text-center">
       <h2 className="font-medium">No devices onboarded yet</h2>
       <p className="mx-auto mt-2 max-w-md text-sm text-fg-secondary">
-        Run discovery to find the cameras already on your network. SentriX works
+        Scan the network to find the cameras already installed. SentriX works
         with the hardware you own — Hikvision, CP Plus, Dahua, Matrix, Secureye
         and 24 other brands — so nothing needs replacing.
       </p>
       <a className="btn-primary mt-5 inline-flex" href="/devices/discover">
-        Find cameras
+        Scan Network
       </a>
     </div>
   );
@@ -206,9 +206,14 @@ function DeviceTable({
                 {d.last_seen_at ? formatIST(d.last_seen_at) : 'never'}
               </td>
               <td className="p-3">
-                <button className="btn-ghost text-xs" onClick={() => onDiagnose(d)}>
-                  Diagnose
-                </button>
+                <div className="flex gap-1">
+                  <a className="btn-ghost text-xs" href={`/devices/${d.id}`}>
+                    Open
+                  </a>
+                  <button className="btn-ghost text-xs" onClick={() => onDiagnose(d)}>
+                    Diagnose
+                  </button>
+                </div>
               </td>
             </tr>
           ))}
